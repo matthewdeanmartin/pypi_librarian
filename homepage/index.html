@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PyPI Librarian | Python package metadata and downloads</title>
+    <meta
+      name="description"
+      content="Query PyPI project metadata, inspect releases and download distribution files with PyPI Librarian. Use the CLI for one package or Python for bulk queries."
+    />
+    <link rel="canonical" href="https://matthewdeanmartin.github.io/pypi_librarian/" />
+    <link rel="icon" href="mark.svg" />
+    <link rel="sitemap" type="application/xml" href="sitemap.xml" />
+    <meta property="og:title" content="PyPI Librarian | Python package metadata and downloads" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://matthewdeanmartin.github.io/pypi_librarian/" />
+    <meta
+      property="og:description"
+      content="Query PyPI project metadata, inspect releases and download distribution files with PyPI Librarian. Use the CLI for one package or Python for bulk queries."
+    />
+    <meta property="og:image" content="https://matthewdeanmartin.github.io/pypi_librarian/preview.png" />
+    <meta property="og:image:alt" content="PyPI Librarian | Python package metadata and downloads" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareSourceCode",
+        "name": "pypi_librarian",
+        "url": "https://matthewdeanmartin.github.io/pypi_librarian/",
+        "description": "Query PyPI project metadata, inspect releases and download distribution files with PyPI Librarian. Use the CLI for one package or Python for bulk queries.",
+        "programmingLanguage": "Python",
+        "codeRepository": "https://github.com/matthewdeanmartin/pypi_librarian",
+        "sameAs": "https://pypi.org/project/pypi-librarian/",
+        "author": { "@type": "Person", "name": "Matthew Dean Martin" }
+      }
+    </script>
+    <link rel="stylesheet" href="homepage.css" />
+    <script>
+      const root = document.documentElement;
+      try {
+        for (const key of ["theme", "mode"])
+          root.dataset[key] = localStorage.getItem("pypi_librarian:" + key) || "";
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <strong
+        ><svg
+          xmlns="http://www.w3.org/2000/svg"
+          viewBox="0 0 40 40"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M5 6h8v28H5z M15 6h7v28h-7z M24 9l7-2 6 25-7 2zM6 26h6m5 0h4" /></svg
+        >pypi_librarian</strong
+      >
+      <nav aria-label="Project">
+        <a href="https://pypi-librarian.readthedocs.io/en/latest/">Read the Docs</a
+        ><a href="https://github.com/matthewdeanmartin/pypi_librarian">GitHub</a>
+      </nav>
+      <div hidden id="display">
+        <label
+          >Theme
+          <select id="theme">
+            <option value="default">Cardstock</option>
+            <option value="alt">Ink</option>
+          </select></label
+        >
+        <div role="radiogroup" aria-label="Color mode" class="modes">
+          <label title="Follow browser preference"
+            ><input type="radio" name="mode" value="auto" aria-label="Browser preference" /><span
+              ><svg
+                aria-hidden="true"
+                width="21"
+                height="21"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="1.8"
+              >
+                <path d="M3 4h18v13H3zM12 17v4m-5 0h10" /></svg
+              >Browser</span
+            ></label
+          ><label title="Use light colors"
+            ><input type="radio" name="mode" value="light" aria-label="Light" /><span
+              ><svg
+                aria-hidden="true"
+                width="21"
+                height="21"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="1.8"
+              >
+                <path
+                  d="M12 7a5 5 0 1 0 .01 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"
+                /></svg
+              >Light</span
+            ></label
+          ><label title="Use dark colors"
+            ><input type="radio" name="mode" value="dark" aria-label="Dark" /><span
+              ><svg
+                aria-hidden="true"
+                width="21"
+                height="21"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="1.8"
+              >
+                <path d="M21 14A9 9 0 0 1 10 3a9.3 9.3 0 1 0 11 11Z" /></svg
+              >Dark</span
+            ></label
+          >
+        </div>
+      </div>
+    </header>
+    <main id="main">
+      <section>
+        <small>PyPI Librarian &nbsp; / &nbsp; Python package research</small>
+        <h1>Browse the <em>package stacks.</em></h1>
+        <p>
+          Inspect a release, collect its files for analysis or track changes across a list of projects.
+          Use the command line for a quick lookup and the Python API for repeat requests.
+        </p>
+      </section>
+      <article>
+        <small>Catalogue card &nbsp; № 01</small>
+        <h2>Look up a project</h2>
+        <div class="split">
+          <p>
+            Start with the current metadata for <code>httpx</code>. Run the commands from a checkout to
+            try the repository’s CLI.
+          </p>
+          <pre><code>uv run pypi-librarian info httpx</code></pre>
+        </div>
+      </article>
+      <article>
+        <small>Catalogue card &nbsp; № 02</small>
+        <h2>Plan a larger collection</h2>
+        <p>
+          Use a synchronous repository call for one project. For a list, the bulk API can request several
+          projects concurrently. Download only the distributions you need for inspection.
+        </p>
+        <a href="https://github.com/matthewdeanmartin/pypi_librarian/blob/master/docs/bulk.md"
+          >Explore bulk queries →</a
+        >
+      </article>
+    </main>
+    <footer>
+      <a href="https://pypi.org/project/pypi-librarian/">PyPI</a
+      ><a href="https://github.com/matthewdeanmartin/pypi_librarian/tree/master/docs">Project notes</a
+      ><a href="https://github.com/matthewdeanmartin/pypi_librarian">GitHub</a
+      ><a href="sitemap.xml">Sitemap</a>
+    </footer>
+    <script>
+      for (const input of document.querySelectorAll("#display select, #display input")) {
+        const key = input.name || input.id;
+        if (key === "mode") input.checked = input.value === (root.dataset.mode || "auto");
+        else if (root.dataset[key]) input.value = root.dataset[key];
+        input.onchange = () => {
+          root.dataset[key] = input.value;
+          try {
+            localStorage.setItem("pypi_librarian:" + key, input.value);
+          } catch {}
+        };
+      }
+      document.getElementById("display").hidden = false;
+    </script>
+  </body>
+</html>
