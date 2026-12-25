@@ -35,7 +35,7 @@ classifiers = [
 bigquery = ["google-cloud-bigquery>=3.25"]
 
 [project.urls]
-Homepage = "https://github.com/matthewdeanmartin/pypi_librarian"
+Homepage = "https://matthewdeanmartin.github.io/pypi_librarian/"
 Repository = "https://github.com/matthewdeanmartin/pypi_librarian"
 Documentation = "https://pypi-librarian.readthedocs.io/"
 Changelog = "https://github.com/matthewdeanmartin/pypi_librarian/blob/master/CHANGELOG.md"

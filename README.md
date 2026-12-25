@@ -1,5 +1,7 @@
 # pypi-librarian
 
+[Product page](https://matthewdeanmartin.github.io/pypi_librarian/)
+
 A Python library and command line tool for reading [PyPI](https://pypi.org): metadata, files, owners, changes and search.
 
 PyPI's XML-RPC API used to do most of this. Many of its methods are gone, and PyPI's web pages now sit behind a bot challenge. pypi-librarian does each job with whatever works today, prefers PyPI's official APIs, and tells you plainly when an answer comes from somewhere else.
