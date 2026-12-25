@@ -9,12 +9,14 @@ to this package — callers should use Repository methods instead.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 __all__ = [
     "NewPackage",
     "NewRelease",
+    "Ownership",
     "Package",
     "Project",
     "ProjectInfo",
@@ -45,6 +47,13 @@ class ReleaseFile:
     yanked: bool
     yanked_reason: str | None
     raw: dict[str, Any] = field(default_factory=dict)
+    core_metadata_sha256: str | None = None  # set when metadata_url exists
+    provenance_url: str | None = None  # attestations, if any were published
+
+    @property
+    def metadata_url(self) -> str | None:
+        """URL of the standalone ``METADATA`` file (PEP 658), if PyPI has one."""
+        return f"{self.url}.metadata" if self.core_metadata_sha256 else None
 
 
 @dataclass(frozen=True)
@@ -70,6 +79,8 @@ class ProjectInfo:
     yanked: bool
     yanked_reason: str | None
     raw: dict[str, Any] = field(default_factory=dict)
+    license_expression: str | None = None  # SPDX, replaces ``license`` (PEP 639)
+    project_urls: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -119,24 +130,50 @@ class Package:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Ownership:
+    """Who can publish a project, from the JSON API ``ownership`` key."""
+
+    organization: str | None
+    roles: tuple[tuple[str, str], ...]  # (role, username), e.g. ("Owner", "alice")
+
+
 @dataclass
 class Project:
     """All known data about a project across every version."""
 
     name: str
     info: ProjectInfo  # metadata from the latest version
-    releases: list[Release]  # all versions in PyPI order
     latest_files: list[ReleaseFile]  # files for the latest version (``urls`` key)
     raw: dict[str, Any] = field(default_factory=dict)
+    ownership: Ownership | None = None
+    release_loader: Callable[[], list[Release]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _releases: list[Release] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
+    def releases(self) -> list[Release]:
+        """Every version that has files, oldest first.
+
+        PyPI deprecated the ``releases`` key of the JSON API, so this comes from the
+        Index API. The first access makes one extra (cacheable) request.
+        """
+        if self._releases is None:
+            self._releases = self.release_loader() if self.release_loader else []
+        return self._releases
 
 
 @dataclass
 class User:
-    """A PyPI user and the list of packages they maintain."""
+    """A PyPI user and the packages they maintain."""
 
     name: str
     packages: list[str]  # package names (not Package objects — avoids N HTTP calls)
     raw: dict[str, Any] = field(default_factory=dict)
+    roles: dict[str, str] = field(default_factory=dict)  # package name -> role
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +197,13 @@ def _release_file_from_dict(d: dict[str, Any]) -> ReleaseFile:
         yanked=d.get("yanked", False),
         yanked_reason=d.get("yanked_reason"),
         raw=d,
+        core_metadata_sha256=metadata_hash(d.get("core-metadata")),
     )
+
+
+def metadata_hash(value: Any) -> str | None:
+    """Return the SHA-256 from a ``core-metadata`` value (``false`` or hashes)."""
+    return value.get("sha256") if isinstance(value, dict) else None
 
 
 def _project_info_from_dict(info: dict[str, Any]) -> ProjectInfo:
@@ -190,32 +233,32 @@ def _project_info_from_dict(info: dict[str, Any]) -> ProjectInfo:
         yanked=info.get("yanked", False),
         yanked_reason=info.get("yanked_reason"),
         raw=info,
+        license_expression=info.get("license_expression"),
+        project_urls=dict(project_urls),
     )
 
 
-def _release_from_version_entry(
-    version: str, file_list: list[dict[str, Any]]
-) -> Release:
-    return Release(
-        version=version,
-        files=[_release_file_from_dict(f) for f in file_list],
-        raw={"version": version, "files": file_list},
+def _ownership_from_dict(value: dict[str, Any] | None) -> Ownership | None:
+    if value is None:
+        return None
+    return Ownership(
+        organization=value.get("organization"),
+        roles=tuple((r["role"], r["user"]) for r in value.get("roles") or []),
     )
 
 
-def _project_from_json(data: dict[str, Any]) -> Project:
+def _project_from_json(
+    data: dict[str, Any],
+    release_loader: Callable[[], list[Release]] | None = None,
+) -> Project:
     info = _project_info_from_dict(data["info"])
-    releases_raw: dict[str, list[dict[str, Any]]] = data.get("releases") or {}
-    releases = [
-        _release_from_version_entry(ver, files) for ver, files in releases_raw.items()
-    ]
-    latest_files = [_release_file_from_dict(f) for f in (data.get("urls") or [])]
     return Project(
         name=info.name,
         info=info,
-        releases=releases,
-        latest_files=latest_files,
+        latest_files=[_release_file_from_dict(f) for f in (data.get("urls") or [])],
         raw=data,
+        ownership=_ownership_from_dict(data.get("ownership")),
+        release_loader=release_loader,
     )
 
 
@@ -229,23 +272,6 @@ def _package_from_json(data: dict[str, Any]) -> Package:
         files=files,
         raw=data,
     )
-
-
-def _user_from_html(name: str, html_text: str) -> User:
-    """Parse a PyPI user profile page to extract maintained package names."""
-    from lxml import html as lxml_html  # local import — lxml only needed here
-
-    tree = lxml_html.fromstring(html_text)
-    hrefs: list[str] = tree.xpath("//a[contains(@href, '/project/')]/@href")
-    seen: set[str] = set()
-    packages: list[str] = []
-    for href in hrefs:
-        # href looks like "/project/some-package/"
-        slug = href.strip("/").split("/")[-1]
-        if slug and slug not in seen:
-            seen.add(slug)
-            packages.append(slug)
-    return User(name=name, packages=packages, raw={"html_parsed": True})
 
 
 def _new_package_from_rss_item(item: Any) -> NewPackage:

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pypi_librarian"
 dynamic = ["version"]
-description = "Library for querying and downloading PyPI package metadata and files."
+description = "A polite client for PyPI: metadata, files, changes, owners and search, now that most of XML-RPC is gone."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
@@ -14,10 +14,10 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
   "httpx2>=2.0,<3",
-  "lxml",
-  "tenacity",
+  "packaging>=24.1",
 ]
 classifiers = [
+  "Development Status :: 3 - Alpha",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python",
   "Programming Language :: Python :: 3",
@@ -31,9 +31,14 @@ classifiers = [
   "Topic :: Software Development :: Libraries",
 ]
 
+[project.optional-dependencies]
+bigquery = ["google-cloud-bigquery>=3.25"]
+
 [project.urls]
 Homepage = "https://github.com/matthewdeanmartin/pypi_librarian"
 Repository = "https://github.com/matthewdeanmartin/pypi_librarian"
+Documentation = "https://pypi-librarian.readthedocs.io/"
+Changelog = "https://github.com/matthewdeanmartin/pypi_librarian/blob/master/CHANGELOG.md"
 
 [project.scripts]
 pypi-librarian = "pypi_librarian.__main__:main"
@@ -44,6 +49,7 @@ dev = [
     "troml-dev-status>=0.6.0",
     "dont-be-lazy>=0.1.2",
     "pydoc-fork>=3.0.0",
+    "keepachangelog-manager-fork>=6.13.0",
 
   "bandit",
   "black",
@@ -93,9 +99,14 @@ ignore = ["RUF100", "E501"]
 [tool.pytest.ini_options]
 testpaths = ["test"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
   "integration: marks tests that require network access to PyPI (deselect with -m 'not integration')",
 ]
+
+[tool.vulture]
+paths = ["pypi_librarian", "test"]
+min_confidence = 80
 
 [tool.mypy]
 python_version = "3.11"
@@ -108,3 +119,14 @@ pretty = true
 
 [tool.uv.pip]
 universal = true
+
+[tool.changelogmanager.versioning]
+scheme = "semver"
+
+[tool.changelogmanager.validation]
+enforce_preamble = true
+format = "auto"
+
+[[tool.changelogmanager.components]]
+name = "default"
+changelog = "CHANGELOG.md"

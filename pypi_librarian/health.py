@@ -14,7 +14,7 @@ Score components
 ----------------
 - **has_summary** (0.10): ``info.summary`` is non-empty.
 - **has_classifiers** (0.10): ``info.classifiers`` is non-empty.
-- **has_license** (0.10): ``info.license`` is non-empty.
+- **has_license** (0.10): a licence expression, text or classifier is present.
 - **requires_python_recent** (0.15): ``requires_python`` targets Python 3.8+.
 - **not_yanked** (0.10): latest version is not yanked.
 - **release_cadence** (0.20): has had a release in the past 2 years.
@@ -110,7 +110,9 @@ def score_project(
         notes.append("No PyPI classifiers")
 
     # --- has_license ---
-    if info.license and info.license.strip():
+    if (info.license_expression or info.license or "").strip() or any(
+        c.startswith("License ::") for c in info.classifiers
+    ):
         earned["has_license"] = weights["has_license"]
     else:
         earned["has_license"] = 0.0

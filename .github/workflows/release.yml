@@ -1,0 +1,126 @@
+# Release, step 2 of 2: publish what was tagged.
+#
+# "Prepare Release" bumped the version first, so the tag created by publishing the
+# draft GitHub release already contains the version being uploaded. This workflow
+# changes nothing in the repository. If it fails, see docs/releasing.md.
+
+---
+name: Release
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Identify build checkout
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and check metadata
+        run: make build
+
+      - name: Verify tag, source, lockfile and builds agree
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: uv run kaclm release-verify --tag "$TAG" --dist dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+          # Long enough to re-run only the publish job days later.
+          retention-days: 30
+
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build
+    permissions:
+      id-token: write
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pypi-librarian
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: packages
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          verbose: 'true'
+          # A re-run after a partial upload sends only the missing files.
+          skip-existing: 'true'
+
+  confirm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [build, publish]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Require the original build commit
+        env:
+          EXPECTED: ${{ needs.build.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: packages
+          path: dist/
+
+      - name: Confirm distribution hashes on PyPI
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: uv run python scripts/confirm_release.py "$TAG" dist

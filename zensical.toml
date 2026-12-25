@@ -1,0 +1,26 @@
+[project]
+site_name = "pypi-librarian"
+site_url = "https://pypi-librarian.readthedocs.io/"
+site_description = "A Python library and command line tool for reading PyPI: metadata, files, owners, changes and search."
+docs_dir = "docs"
+site_dir = "site"
+repo_url = "https://github.com/matthewdeanmartin/pypi_librarian"
+
+nav = [
+  {"Home" = "index.md"},
+  {"Getting Started" = "getting-started.md"},
+  {"Data Sources" = "data-sources.md"},
+  {"Good Manners" = "good-manners.md"},
+  {"Moving from XML-RPC" = "xmlrpc.md"},
+  {"CLI Reference" = "cli.md"},
+  {"Python API" = "api.md"},
+  {"Data Models" = "models.md"},
+  {"Bulk Operations" = "bulk.md"},
+  {"Enrichment" = "enrichment.md"},
+  {"Configuration" = "configuration.md"},
+  {"Releasing" = "releasing.md"},
+  {"Changelog" = "changelog.md"},
+]
+
+[project.theme]
+variant = "modern"

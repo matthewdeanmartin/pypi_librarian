@@ -1,286 +1,122 @@
 # Python API
 
-The primary entry point is the `Repository` class. Import it from the top-level package:
-
 ```python
 from pypi_librarian import Repository
-```
 
----
+repo = Repository()
+```
 
 ## `Repository`
 
-```python
-class Repository:
-    def __init__(
-        self,
-        base_url: str = "https://pypi.org",
-        max_concurrency: int = 10,
-    ): ...
-```
-
-**Parameters:**
-
-| Parameter | Default | Description |
+| Argument | Default | Description |
 |---|---|---|
-| `base_url` | `"https://pypi.org"` | Base URL of the PyPI-compatible index to query |
-| `max_concurrency` | `10` | Maximum concurrent requests used by async bulk methods |
+| `base_url` | `"https://pypi.org"` | Package index |
+| `max_concurrency` | `1` | Concurrent requests in bulk methods. At most 4 on public hosts |
+| `config` | `HttpConfig()` | [Rate, contact, cache and retries](configuration.md) |
+| `local_cache` | `LocalCacheSource()` | uv and pip caches, for `get_core_metadata(use_local_cache=True)` |
 
----
+### One project
 
-### Single-object queries (synchronous)
+| Method | Returns |
+|---|---|
+| `get_project(name)` | `Project`, with the latest metadata |
+| `get_package(name, version)` | `Package`, one release and its files |
+| `get_simple_project(name)` | `SimpleProject`: files, versions and status |
+| `get_core_metadata(name, version=None, use_local_cache=False)` | `CoreMetadata`, [from the cheapest source](data-sources.md#core-metadata-from-the-cdn) |
+| `get_ownership(name)` | `Ownership`: organization and roles |
+| `project_updates(name)` | `list[NewRelease]`, from RSS |
 
-These methods make one HTTP request and return immediately. No event loop required.
+### Across the index
 
-#### `get_project`
+| Method | Returns |
+|---|---|
+| `get_index()` | `IndexSnapshot` of every project |
+| `get_all_package_names()` | Iterator of names |
+| `newest_packages(count=40)` | `list[NewPackage]`, from RSS |
+| `latest_updates(count=100)` | `list[NewRelease]`, from RSS |
+| `iter_changes(serial)` | Iterator of `ChangeEvent`, from XML-RPC |
+
+To follow changes, keep the serial between runs:
 
 ```python
-def get_project(self, name: str) -> Project
+index = repo.get_index()
+for name in index.changed_since(previous_serial):
+    print(repo.get_project(name).info.version)
+previous_serial = index.last_serial
 ```
 
-Fetch all metadata for a package across every released version.
+### Users
 
-Raises `ValueError` if the package is not found.
+| Method | Returns |
+|---|---|
+| `get_user(name, source="xmlrpc")` | `User`, with package names and roles |
+| `project_names_by_user(name, source=...)` | `list[str]` |
+| `projects_by_user(name, source=...)` | `list[Project]`, one request each |
+
+`source` is `"xmlrpc"` (PyPI) or [`"ecosystems"`](data-sources.md#packages-by-user-ecosystems). PyPI returns an empty list for a user that does not exist.
+
+### Finding packages
+
+| Method | Returns |
+|---|---|
+| `browse(classifiers, source=...)` | `list[WarehouseHit]` |
+| `search(text, source=..., limit=100)` | `list[WarehouseHit]` |
+
+`source` is required: `"clickhouse"`, `"bigquery"`, or a source object. See [Data Sources](data-sources.md#finding-packages-clickhouse-and-bigquery).
+
+### Several projects at once
+
+| Method | Returns |
+|---|---|
+| `get_many_projects(names)` | `list[Project]` |
+| `get_many_packages([(name, version), ...])` | `list[Package]` |
+
+Results keep the order given. Projects that do not exist are left out.
+
+### Files
+
+| Method | Returns |
+|---|---|
+| `download(name, version=None, dest_dir=".", policy=None)` | `DownloadResult` |
+| `download_many(names, dest_dir=".", policy=None, resume=False)` | `list[DownloadResult]` |
+| `fetch_metadata(dest_dir="metadata", names=None, limit=0, everything=False)` | Number of files written |
+
+See [Bulk Operations](bulk.md).
+
+### Enrichment
+
+`get_download_stats(name)`, `get_github_info(name)` and `health_score(name)`. See [Enrichment](enrichment.md).
+
+## Async
+
+`get_many_projects_async`, `get_many_packages_async` and `get_all_package_names_async` are for code that already runs an event loop. `Downloader` and `FetchMetadata` have async methods too.
 
 ```python
-repo = Repository()
-project = repo.get_project("requests")
-print(project.info.version)           # latest version
-print(len(project.releases))          # number of releases
+projects = await repo.get_many_projects_async(["requests", "flask"])
 ```
 
-#### `get_package`
+`Project.releases` makes a blocking request the first time you read it. In async code, read it in a thread.
+
+The sync methods also work where a loop is already running, such as Jupyter.
+
+## Errors
+
+| Exception | Meaning |
+|---|---|
+| `NotFoundError` | No such project, release or user. Also a `ValueError` |
+| `RateLimitedError` | The server wants a longer pause than `max_wait`. See `retry_after` |
+| `BotChallengeError` | The page is only for browsers |
+| `RemovedApiError` | PyPI switched the method off. Also a `NotImplementedError` |
+| `SourceUnavailableError` | The source cannot answer, for example a missing extra |
+| `ChecksumMismatchError` | A file does not match its published hash |
+
+All of them inherit from `PypiLibrarianError`. Other HTTP failures raise `httpx2.HTTPError`. Invalid arguments raise `ValueError`.
 
 ```python
-def get_package(self, name: str, version: str) -> Package
-```
-
-Fetch metadata for a specific (name, version) pair.
-
-```python
-pkg = repo.get_package("requests", "2.31.0")
-print(pkg.info.requires_python)
-```
-
-#### `get_user`
-
-```python
-def get_user(self, name: str) -> User
-```
-
-Fetch a PyPI user's profile and the list of packages they maintain.
-
-```python
-user = repo.get_user("kennethreitz")
-print(user.packages)   # list of package name strings
-```
-
-#### `get_all_package_names`
-
-```python
-def get_all_package_names(self) -> Iterator[str]
-```
-
-Lazily yield every package name on the index (roughly 600 000+ on PyPI). Parses the `/simple/` HTML index.
-
-```python
-for name in repo.get_all_package_names():
-    print(name)
-```
-
-#### `project_names_by_user`
-
-```python
-def project_names_by_user(self, name: str) -> list[str]
-```
-
-Return the list of package names maintained by a user without fetching full metadata.
-
-#### `projects_by_user`
-
-```python
-def projects_by_user(self, name: str) -> list[Project]
-```
-
-Return full `Project` objects for every package maintained by a user. Makes one request per package — use sparingly for prolific maintainers.
-
----
-
-### RSS feeds (synchronous)
-
-#### `newest_packages`
-
-```python
-def newest_packages(self, count: int = 40) -> list[NewPackage]
-```
-
-Return the most recently *created* packages from the PyPI RSS feed.
-
-#### `latest_updates`
-
-```python
-def latest_updates(self, count: int = 40) -> list[NewRelease]
-```
-
-Return the most recently *updated* packages from the PyPI RSS feed.
-
----
-
-### Bulk queries (synchronous wrappers)
-
-These methods run async operations in a thread and block until complete.
-
-#### `get_many_projects`
-
-```python
-def get_many_projects(self, names: list[str]) -> list[Project]
-```
-
-Fetch `Project` objects for multiple packages concurrently. Respects `max_concurrency`.
-
-```python
-projects = repo.get_many_projects(["requests", "flask", "httpx"])
-for p in projects:
-    print(p.info.name, p.info.version)
-```
-
-#### `get_many_packages`
-
-```python
-def get_many_packages(self, items: list[tuple[str, str]]) -> list[Package]
-```
-
-Fetch `Package` objects for multiple (name, version) pairs concurrently.
-
-```python
-items = [("requests", "2.31.0"), ("flask", "3.0.0")]
-packages = repo.get_many_packages(items)
-```
-
----
-
-### Bulk queries (async)
-
-Use these directly when you are already in an async context.
-
-#### `get_many_projects_async`
-
-```python
-async def get_many_projects_async(self, names: list[str]) -> list[Project]
-```
-
-#### `get_many_packages_async`
-
-```python
-async def get_many_packages_async(
-    self, items: list[tuple[str, str]]
-) -> list[Package]
-```
-
-#### `get_all_package_names_async`
-
-```python
-async def get_all_package_names_async(self) -> AsyncIterator[str]
-```
-
----
-
-### Downloads (via `Repository`)
-
-Convenience wrappers that delegate to `Downloader`.
-
-#### `download`
-
-```python
-def download(
-    self,
-    name: str,
-    version: str | None = None,
-    dest_dir: str | Path = ".",
-    policy: DownloadPolicy | None = None,
-) -> DownloadResult
-```
-
-Download distribution files for one package synchronously.
-
-#### `download_many`
-
-```python
-def download_many(
-    self,
-    names: list[str],
-    dest_dir: str | Path = ".",
-    policy: DownloadPolicy | None = None,
-    resume: bool = False,
-) -> list[DownloadResult]
-```
-
-Download distribution files for multiple packages concurrently.
-
----
-
-### Metadata fetching (via `Repository`)
-
-#### `fetch_metadata`
-
-```python
-def fetch_metadata(
-    self,
-    dest_dir: str | Path = "metadata",
-    names: list[str] | None = None,
-    limit: int = 0,
-) -> int
-```
-
-Fetch raw JSON metadata for many packages and write one `.json` file per package. Returns the number of packages fetched.
-
----
-
-## `run_async` utility
-
-When you need to call an async method from synchronous code and do not want to manage an event loop yourself:
-
-```python
-from pypi_librarian.utils import run_async
-
-results = run_async(repo.get_many_projects_async(["requests", "flask"]))
-```
-
-- Uses `asyncio.run()` when no event loop is running
-- Falls back to a thread pool when called from inside a running loop (e.g., a Jupyter notebook)
-
----
-
-## Calling from async code
-
-pypi-librarian works naturally inside existing async applications:
-
-```python
-import asyncio
-from pypi_librarian import Repository
-
-async def main():
-    repo = Repository(max_concurrency=20)
-    projects = await repo.get_many_projects_async(["requests", "flask", "httpx"])
-    for p in projects:
-        print(p.info.name, p.info.version)
-
-asyncio.run(main())
-```
-
----
-
-## Error handling
-
-```python
-from pypi_librarian import Repository
-
-repo = Repository()
+from pypi_librarian import NotFoundError
 
 try:
-    project = repo.get_project("this-package-does-not-exist-xyz")
-except ValueError as exc:
-    print("Not found:", exc)
+    repo.get_project("no-such-project-xyz")
+except NotFoundError as exc:
+    print(exc)
 ```
-
-Network errors raise standard `httpx` exceptions (`httpx.HTTPError` and its subclasses). Wrap bulk calls in a `try/except` if you need to handle transient failures.

@@ -8,9 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx2
 import pytest
 
 from pypi_librarian.download import (
@@ -55,7 +53,6 @@ def _fake_package_json(name: str = "test-pkg", version: str = "1.0.0") -> dict:
 
 
 FAKE_CONTENT = b"fake wheel content for testing"
-FAKE_SHA256 = hashlib.sha256(FAKE_CONTENT).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -67,15 +64,13 @@ class TestDownloadPolicy:
     def test_defaults(self):
         policy = DownloadPolicy()
         assert policy.file_types == ["bdist_wheel", "sdist"]
-        assert policy.max_workers == 10
-        assert policy.rate_limit == 10.0
+        assert policy.max_workers == 1
         assert policy.verify_checksums is True
 
     def test_custom(self):
         policy = DownloadPolicy(
             file_types=["bdist_wheel"],
             max_workers=5,
-            rate_limit=5.0,
             verify_checksums=False,
         )
         assert policy.file_types == ["bdist_wheel"]
@@ -132,217 +127,116 @@ class TestCheckpoint:
 
 
 # ---------------------------------------------------------------------------
-# Downloader — download_one
+# Downloader
 # ---------------------------------------------------------------------------
 
 
-class TestDownloaderDownloadOne:
-    @pytest.mark.asyncio
-    async def test_download_one_not_found(self, tmp_path):
-        dl = Downloader(dest_dir=tmp_path)
-        with patch("pypi_librarian.download.AsyncJsonEndpoints") as MockAPI:
-            mock_api = MockAPI.return_value
-            mock_api.package_json = AsyncMock(return_value=None)
-            mock_api.close = AsyncMock()
+@pytest.fixture()
+def index(httpx2_mock):
+    """Serve one package's JSON and both of its files."""
 
-            result = await dl.download_one("no-such-pkg")
-
-        assert result.errors
-        assert result.files == []
-
-    @pytest.mark.asyncio
-    async def test_download_one_success(self, tmp_path):
-        dl = Downloader(
-            dest_dir=tmp_path, policy=DownloadPolicy(verify_checksums=False)
+    def serve(data: dict, name: str = "test-pkg") -> None:
+        httpx2_mock.add_response(
+            url=f"https://pypi.org/pypi/{name}/json", json=data, is_reusable=True
         )
-        pkg_data = _fake_package_json()
-
-        with patch("pypi_librarian.download.AsyncJsonEndpoints") as MockAPI:
-            mock_api = MockAPI.return_value
-            mock_api.package_json = AsyncMock(return_value=pkg_data)
-            mock_api.close = AsyncMock()
-
-            with patch.object(dl, "_download_file", new_callable=AsyncMock) as mock_dl:
-                result = await dl.download_one("test-pkg")
-
-        assert result.name == "test-pkg"
-        assert result.version == "1.0.0"
-        assert len(result.files) == 2  # wheel + sdist
-        assert mock_dl.call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_download_one_filters_by_type(self, tmp_path):
-        policy = DownloadPolicy(file_types=["bdist_wheel"], verify_checksums=False)
-        dl = Downloader(dest_dir=tmp_path, policy=policy)
-        pkg_data = _fake_package_json()
-
-        with patch("pypi_librarian.download.AsyncJsonEndpoints") as MockAPI:
-            mock_api = MockAPI.return_value
-            mock_api.package_json = AsyncMock(return_value=pkg_data)
-            mock_api.close = AsyncMock()
-
-            with patch.object(dl, "_download_file", new_callable=AsyncMock):
-                result = await dl.download_one("test-pkg")
-
-        assert len(result.files) == 1  # only wheel
-        assert len(result.skipped) == 1  # sdist skipped
-
-    @pytest.mark.asyncio
-    async def test_download_one_specific_version(self, tmp_path):
-        dl = Downloader(
-            dest_dir=tmp_path, policy=DownloadPolicy(verify_checksums=False)
-        )
-        pkg_data = _fake_package_json(version="2.0.0")
-
-        with patch("pypi_librarian.download.AsyncJsonEndpoints") as MockAPI:
-            mock_api = MockAPI.return_value
-            mock_api.package_version_json = AsyncMock(return_value=pkg_data)
-            mock_api.close = AsyncMock()
-
-            with patch.object(dl, "_download_file", new_callable=AsyncMock):
-                result = await dl.download_one("test-pkg", version="2.0.0")
-
-        assert result.version == "2.0.0"
-
-
-# ---------------------------------------------------------------------------
-# Downloader — download_many
-# ---------------------------------------------------------------------------
-
-
-class TestDownloaderDownloadMany:
-    @pytest.mark.asyncio
-    async def test_download_many_returns_results_for_all(self, tmp_path):
-        dl = Downloader(
-            dest_dir=tmp_path, policy=DownloadPolicy(verify_checksums=False)
-        )
-
-        with patch.object(dl, "download_one", new_callable=AsyncMock) as mock_one:
-            mock_one.return_value = DownloadResult(
-                name="pkg", version="1.0", files=["a.whl"]
+        for file in data["urls"]:
+            httpx2_mock.add_response(
+                url=file["url"], content=FAKE_CONTENT, is_optional=True
             )
-            results = await dl.download_many(["pkg1", "pkg2"])
 
-        assert len(results) == 2
-
-    @pytest.mark.asyncio
-    async def test_download_many_handles_exception(self, tmp_path):
-        dl = Downloader(dest_dir=tmp_path)
-
-        async def _fail(name, version=None):
-            raise RuntimeError("boom")
-
-        with patch.object(dl, "download_one", side_effect=_fail):
-            results = await dl.download_many(["pkg1"])
-
-        assert len(results) == 1
-        assert results[0].errors
-        assert "RuntimeError" in results[0].errors[0]
+    return serve
 
 
-# ---------------------------------------------------------------------------
-# Downloader — go_or_resume
-# ---------------------------------------------------------------------------
+class TestDownloader:
+    def test_wheel_and_sdist(self, tmp_path, index):
+        index(_fake_package_json())
+        result = Downloader(tmp_path).download_one_sync("test-pkg")
+        assert result.errors == []
+        assert [Path(f).name for f in result.files] == [
+            "test-pkg-1.0.0-py3-none-any.whl",
+            "test-pkg-1.0.0.tar.gz",
+        ]
+        assert all(Path(f).read_bytes() == FAKE_CONTENT for f in result.files)
 
+    def test_requests_are_spaced_out(self, tmp_path, index, sleeps):
+        index(_fake_package_json())
+        Downloader(tmp_path).download_one_sync("test-pkg")
+        assert sleeps == [pytest.approx(1, abs=0.3)]  # second file, same host
 
-class TestDownloaderResume:
-    @pytest.mark.asyncio
-    async def test_resume_skips_checkpointed(self, tmp_path):
-        # Pre-populate checkpoint
-        cp_path = tmp_path / ".pypi_checkpoint.ndjson"
-        cp_path.write_text(
-            json.dumps(
-                {"name": "done-pkg", "version": "1.0", "files": ["a.whl"], "errors": []}
-            )
-            + "\n"
+    def test_filter_by_type(self, tmp_path, index):
+        index(_fake_package_json())
+        policy = DownloadPolicy(file_types=["bdist_wheel"])
+        result = Downloader(tmp_path, policy).download_one_sync("test-pkg")
+        assert len(result.files) == 1
+        assert result.skipped == ["test-pkg-1.0.0.tar.gz"]
+
+    def test_specific_version(self, tmp_path, httpx2_mock):
+        httpx2_mock.add_response(
+            url="https://pypi.org/pypi/test-pkg/2.0/json",
+            json={"info": {"version": "2.0"}, "urls": []},
         )
+        result = Downloader(tmp_path).download_one_sync("test-pkg", "2.0")
+        assert result.version == "2.0"
 
-        dl = Downloader(
-            dest_dir=tmp_path, policy=DownloadPolicy(verify_checksums=False)
-        )
+    def test_existing_files_are_kept(self, tmp_path, index):
+        index(_fake_package_json())
+        Downloader(tmp_path).download_one_sync("test-pkg")
+        again = Downloader(tmp_path).download_one_sync("test-pkg")
+        assert again.files == []
+        assert len(again.skipped) == 2
 
-        with patch("pypi_librarian.download.AsyncJsonEndpoints") as MockAPI:
-            mock_api = MockAPI.return_value
-            # For "done-pkg" version resolution
-            mock_api.package_json = AsyncMock(
-                side_effect=lambda n: (
-                    _fake_package_json(n, "1.0")
-                    if n == "done-pkg"
-                    else _fake_package_json(n, "2.0")
-                )
-            )
-            mock_api.close = AsyncMock()
+    def test_not_found(self, tmp_path, httpx2_mock):
+        httpx2_mock.add_response(status_code=404)
+        result = Downloader(tmp_path).download_one_sync("nope")
+        assert "not found" in result.errors[0]
 
-            with patch.object(dl, "download_many", new_callable=AsyncMock) as mock_many:
-                mock_many.return_value = [
-                    DownloadResult(name="new-pkg", version="2.0", files=["b.whl"])
-                ]
-                results = await dl.go_or_resume(["done-pkg", "new-pkg"])
-
-        # done-pkg should be skipped (checkpoint), new-pkg should be downloaded
-        skipped = [r for r in results if r.skipped]
-        downloaded = [r for r in results if r.files]
-        assert len(skipped) == 1
-        assert skipped[0].name == "done-pkg"
-        assert len(downloaded) == 1
-        assert downloaded[0].name == "new-pkg"
-
-
-# ---------------------------------------------------------------------------
-# Downloader — sync wrappers
-# ---------------------------------------------------------------------------
-
-
-class TestDownloaderSync:
-    def test_download_one_sync(self, tmp_path):
-        dl = Downloader(
-            dest_dir=tmp_path, policy=DownloadPolicy(verify_checksums=False)
-        )
-
-        with patch("pypi_librarian.download.AsyncJsonEndpoints") as MockAPI:
-            mock_api = MockAPI.return_value
-            mock_api.package_json = AsyncMock(return_value=_fake_package_json())
-            mock_api.close = AsyncMock()
-
-            with patch.object(dl, "_download_file", new_callable=AsyncMock):
-                result = dl.download_one_sync("test-pkg")
-
-        assert result.name == "test-pkg"
-        assert len(result.files) == 2
-
-
-# ---------------------------------------------------------------------------
-# Checksum verification
-# ---------------------------------------------------------------------------
-
-
-class TestChecksumVerification:
-    @pytest.mark.asyncio
-    async def test_checksum_mismatch_removes_file(self, tmp_path):
-        dl = Downloader(dest_dir=tmp_path, policy=DownloadPolicy(verify_checksums=True))
-        bad_data = _fake_package_json()
-        # Set wrong checksum
-        bad_data["urls"][0]["digests"]["sha256"] = "wrong_hash"
-        # Only include the wheel
-        bad_data["urls"] = [bad_data["urls"][0]]
-
-        async def _fake_download(url, dest, expected_sha256):
-            # Write content that won't match the expected hash
-            dest.write_bytes(b"actual content")
-            actual_hash = hashlib.sha256(b"actual content").hexdigest()
-            if expected_sha256 and actual_hash != expected_sha256:
-                from pypi_librarian.download import _ChecksumMismatch
-
-                dest.unlink()
-                raise _ChecksumMismatch("SHA256 mismatch")
-
-        with patch("pypi_librarian.download.AsyncJsonEndpoints") as MockAPI:
-            mock_api = MockAPI.return_value
-            mock_api.package_json = AsyncMock(return_value=bad_data)
-            mock_api.close = AsyncMock()
-
-            with patch.object(dl, "_download_file", side_effect=_fake_download):
-                result = await dl.download_one("test-pkg")
-
+    def test_checksum_mismatch(self, tmp_path, index):
+        data = _fake_package_json()
+        data["urls"][0]["digests"]["sha256"] = "0" * 64
+        index(data)
+        result = Downloader(tmp_path).download_one_sync("test-pkg")
         assert result.checksum_ok is False
         assert len(result.errors) == 1
+        assert not list(tmp_path.rglob("*.whl*"))
+
+    def test_checksums_can_be_ignored(self, tmp_path, index):
+        data = _fake_package_json()
+        data["urls"][0]["digests"]["sha256"] = "0" * 64
+        index(data)
+        policy = DownloadPolicy(verify_checksums=False)
+        assert not Downloader(tmp_path, policy).download_one_sync("test-pkg").errors
+
+    def test_file_name_cannot_escape(self, tmp_path, index):
+        data = _fake_package_json()
+        data["urls"] = [{**data["urls"][0], "filename": "../../evil.whl"}]
+        index(data)
+        result = Downloader(tmp_path / "in").download_one_sync("test-pkg")
+        assert "unsafe" in result.errors[0]
+
+    def test_one_failure_does_not_stop_the_rest(self, tmp_path, index):
+        index(_fake_package_json())
+        bad, good = Downloader(tmp_path).download_many_sync(["../x", "test-pkg"])
+        assert "InvalidName" in bad.errors[0]
+        assert len(good.files) == 2
+
+
+class TestResume:
+    def test_finished_packages_are_skipped(self, tmp_path, index):
+        index(_fake_package_json())
+        first = Downloader(tmp_path).go_or_resume_sync(["test-pkg"])
+        assert len(first[0].files) == 2
+        second = Downloader(tmp_path).go_or_resume_sync(["test-pkg"])
+        assert second[0].skipped == ["checkpoint"]
+
+    def test_known_version_needs_no_request(self, tmp_path, httpx2_mock):
+        path = tmp_path / ".pypi_checkpoint.ndjson"
+        path.write_text(json.dumps({"name": "x", "version": "1"}) + "\n")
+        (result,) = Downloader(tmp_path).go_or_resume_sync(["x"], {"x": "1"})
+        assert result.skipped == ["checkpoint"]
+        assert httpx2_mock.get_requests() == []
+
+    def test_failures_are_tried_again(self, tmp_path, httpx2_mock):
+        httpx2_mock.add_response(status_code=404, is_reusable=True)
+        for _ in range(2):
+            (result,) = Downloader(tmp_path).go_or_resume_sync(["x"])
+            assert result.errors

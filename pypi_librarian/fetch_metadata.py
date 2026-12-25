@@ -1,167 +1,194 @@
-# coding=utf-8
-"""
-Bulk metadata fetcher — download JSON metadata for many packages.
+"""Keep a folder of JSON metadata, one ``<name>.json`` per project, up to date.
 
-Writes one ``.json`` file per package into a target directory.
-Resume-safe: skips packages whose ``.json`` already exists.
+Runs are incremental. A manifest records each project's serial and ``ETag``, so a
+repeat run asks PyPI only about projects that changed.
 
 Usage::
 
     from pypi_librarian.fetch_metadata import FetchMetadata
 
-    fm = FetchMetadata(dest_dir="./metadata", limit=100)
-    fm.run()  # sync — fetches up to 100 packages from /simple/
-
-    # Or with an explicit package list:
-    fm.run(names=["requests", "flask", "django"])
+    fm = FetchMetadata(dest_dir="./metadata")
+    fm.run(["requests", "flask"])
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Iterable
+from typing import Any
+from urllib.parse import urlsplit
 
-from pypi_librarian.html_endpoints import AsyncHtmlEndpoints
+from packaging.utils import InvalidName, canonicalize_name
+
+from pypi_librarian.config import DEFAULT_WORKERS, HttpConfig, clamp_workers
 from pypi_librarian.json_endpoints import AsyncJsonEndpoints
-from pypi_librarian.rate_limit import AsyncTokenBucket
+from pypi_librarian.simple_endpoints import AsyncSimpleEndpoints
+from pypi_librarian.transport import AsyncTransport
 from pypi_librarian.utils import run_async
 
 __all__ = ["FetchMetadata"]
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_CONCURRENCY = 10
-_DEFAULT_RATE = 10.0
+# PyPI marks JSON API responses as fresh for this long.
+_FRESH_SECONDS = 900
+
+
+class _Manifest:
+    """Append-only record of what has been fetched. The last line for a name wins."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._rows: dict[str, dict[str, Any]] = {}
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    row = json.loads(line)
+                    self._rows[row["name"]] = row
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    continue  # a run was interrupted while writing this line
+
+    def get(self, name: str) -> dict[str, Any]:
+        return self._rows.get(name, {})
+
+    def record(self, name: str, serial: int, etag: str | None) -> None:
+        row = {"name": name, "serial": serial, "etag": etag, "checked": time.time()}
+        self._rows[name] = row
+        with open(self._path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
 
 
 class FetchMetadata:
     """
-    Fetch and save JSON metadata for PyPI packages.
+    Fetch and refresh JSON metadata for PyPI projects.
 
     Args:
-        dest_dir: Directory to write ``<package>.json`` files into.
-        limit: Maximum number of packages to fetch (0 = unlimited).
-        max_workers: Concurrent HTTP requests.
-        rate_limit: Maximum requests per second.
-        base_url: PyPI base URL.
+        dest_dir: Directory to write into.
+        limit: Most projects to request in one run (0 = no limit).
+        max_workers: Concurrent requests. Public hosts allow at most 4.
+        base_url: Package index to use.
+        config: HTTP settings, including the request rate.
     """
 
     def __init__(
         self,
         dest_dir: str | Path = "metadata",
         limit: int = 0,
-        max_workers: int = _DEFAULT_CONCURRENCY,
-        rate_limit: float = _DEFAULT_RATE,
+        max_workers: int = DEFAULT_WORKERS,
         base_url: str = "https://pypi.org",
+        config: HttpConfig | None = None,
     ) -> None:
         self.dest_dir = Path(dest_dir)
         self.limit = limit
         self.max_workers = max_workers
-        self.rate_limit = rate_limit
         self.base_url = base_url.rstrip("/")
+        self.config = config or HttpConfig()
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    def run(
+        self, names: Iterable[str] | None = None, *, everything: bool = False
+    ) -> int:
+        """Sync version of :meth:`run_async`."""
+        return run_async(self.run_async(names, everything=everything))
 
-    def run(self, names: Iterable[str] | None = None) -> int:
+    async def run_async(
+        self, names: Iterable[str] | None = None, *, everything: bool = False
+    ) -> int:
         """
-        Fetch metadata (sync entry point).
+        Fetch new and changed metadata, and return how many files were written.
 
         Args:
-            names: Explicit list of package names.  If ``None``, all names
-                are sourced from the Simple Repository API (``/simple/``).
-
-        Returns the number of packages successfully fetched.
+            names: Projects to fetch. ``None`` means the whole index.
+            everything: Confirms that you want the whole index. It takes one request
+                per project, which is days of traffic. Needed when *names* is
+                ``None`` and there is no ``limit``.
         """
-        return run_async(self.run_async(names))
-
-    async def run_async(self, names: Iterable[str] | None = None) -> int:
-        """
-        Fetch metadata (async entry point).
-
-        Returns the number of packages successfully fetched.
-        """
-        self.dest_dir.mkdir(parents=True, exist_ok=True)
-        done = self._already_done()
-        logger.info("Already have %d packages in %s", len(done), self.dest_dir)
-
-        if names is not None:
-            todo = [n for n in names if n not in done]
-        else:
-            todo = await self._source_package_names(done)
-
-        if self.limit > 0:
-            todo = todo[: self.limit]
-
-        if not todo:
-            logger.info("Nothing to fetch")
-            return 0
-
-        logger.info("Fetching metadata for %d packages", len(todo))
-
-        sem = asyncio.Semaphore(self.max_workers)
-        bucket = AsyncTokenBucket(rate=self.rate_limit)
-        api = AsyncJsonEndpoints(repo_url=f"{self.base_url}/pypi")
-        count = 0
-
-        async def _fetch_one(name: str) -> bool:
-            async with sem:
-                await bucket.acquire()
-                try:
-                    text = await api.package_json_as_text(name)
-                except Exception as exc:
-                    logger.warning("Failed to fetch %s: %s", name, exc)
-                    return False
-
-            if text is None:
-                logger.debug("Package %s not found (404)", name)
-                return False
-
-            out_path = self.dest_dir / f"{name}.json"
-            out_path.write_text(text, encoding="utf-8")
-            return True
-
-        try:
-            results = await asyncio.gather(
-                *[_fetch_one(n) for n in todo], return_exceptions=True
+        if names is None and not everything and self.limit <= 0:
+            raise ValueError(
+                "This would request every project on the index. Pass names or a limit, "
+                "or use a bulk source such as BigQuery. To do it anyway, pass "
+                "everything=True."
             )
-        finally:
-            await api.close()
+        self.dest_dir.mkdir(parents=True, exist_ok=True)
+        manifest = _Manifest(self.dest_dir / ".pypi_manifest.ndjson")
 
-        for name, result in zip(todo, results):
-            if isinstance(result, BaseException):
-                logger.warning("Error fetching %s: %s", name, result)
-            elif result:
-                count += 1
+        async with AsyncTransport(self.config) as transport:
+            if names is None:
+                index = await AsyncSimpleEndpoints(transport, self.base_url).index()
+                todo = self._changed(index.projects, manifest)
+            else:
+                todo = self._stale(names, manifest)
+            if self.limit > 0:
+                todo = todo[: self.limit]
+            logger.info("%d projects to check", len(todo))
 
-        logger.info("Fetched %d / %d packages", count, len(todo))
-        return count
+            api = AsyncJsonEndpoints(transport, repo_url=f"{self.base_url}/pypi")
+            queue = iter(todo)
+            host = urlsplit(self.base_url).hostname or ""
+            workers = clamp_workers(self.max_workers, host)
+            counts = await asyncio.gather(
+                *[self._work(queue, api, manifest) for _ in range(workers)]
+            )
+        return sum(counts)
 
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
+    def _file(self, name: str) -> Path:
+        return self.dest_dir / f"{name}.json"
 
-    def _already_done(self) -> set[str]:
-        """Return set of package names already fetched (have a .json file)."""
-        if not self.dest_dir.exists():
-            return set()
-        return {
-            f.stem
-            for f in self.dest_dir.iterdir()
-            if f.suffix == ".json" and f.is_file()
-        }
+    def _changed(self, projects: dict[str, int], manifest: _Manifest) -> list[str]:
+        """Names whose serial moved since we last fetched them."""
+        return [
+            name
+            for name, serial in (
+                (canonicalize_name(raw), serial) for raw, serial in projects.items()
+            )
+            if not self._file(name).exists()
+            or serial == 0  # this index has no serials to compare
+            or serial > manifest.get(name).get("serial", -1)
+        ]
 
-    async def _source_package_names(self, done: set[str]) -> list[str]:
-        """Fetch all package names from /simple/ and filter out already-done."""
-        html_ep = AsyncHtmlEndpoints()
-        try:
-            todo: list[str] = []
-            async for name in html_ep.all_async():
-                if name not in done:
-                    todo.append(name)
-            return todo
-        finally:
-            await html_ep.close()
+    def _stale(self, names: Iterable[str], manifest: _Manifest) -> list[str]:
+        """Names not checked within PyPI's own freshness window."""
+        todo = []
+        for raw in dict.fromkeys(names):
+            try:
+                name = str(canonicalize_name(raw, validate=True))
+            except InvalidName:
+                logger.warning("Skipping %r: not a valid project name", raw)
+                continue
+            age = time.time() - manifest.get(name).get("checked", 0)
+            if age >= _FRESH_SECONDS or not self._file(name).exists():
+                todo.append(name)
+        return todo
+
+    async def _work(
+        self, queue: Iterator[str], api: AsyncJsonEndpoints, manifest: _Manifest
+    ) -> int:
+        written = 0
+        for name in queue:
+            try:
+                written += await self._fetch(name, api, manifest)
+            except Exception as exc:
+                logger.warning("Failed to fetch %s: %s", name, exc)
+        return written
+
+    async def _fetch(
+        self, name: str, api: AsyncJsonEndpoints, manifest: _Manifest
+    ) -> bool:
+        path = self._file(name)
+        known = manifest.get(name)
+        etag = known.get("etag") if path.exists() else None
+        response = await api.package_response(name, etag)
+        if response.status_code == 404:
+            logger.info("%s is not on the index", name)
+            return False
+        if response.status_code != 304:
+            response.raise_for_status()
+            partial = path.with_suffix(".part")
+            partial.write_bytes(response.content)
+            partial.replace(path)
+        serial = response.headers.get("x-pypi-last-serial", known.get("serial", 0))
+        manifest.record(name, int(serial), response.headers.get("etag", etag))
+        return response.status_code != 304

@@ -1,117 +1,82 @@
-# coding=utf-8
-"""
-PyPI JSON API endpoints.
+"""PyPI JSON API.
 
-Package level:   GET /pypi/<project_name>/json
-Release level:   GET /pypi/<project_name>/<version>/json
-Top 100 stats:   GET /stats/
-
-Provides both sync (``JsonEndpoints``) and async (``AsyncJsonEndpoints``)
-classes.  The sync class uses ``httpx2.Client``; the async class uses
-``httpx2.AsyncClient``.
+Project: ``GET /pypi/<name>/json``. Release: ``GET /pypi/<name>/<version>/json``.
+Docs: https://docs.pypi.org/api/json/
 """
 
 from __future__ import annotations
 
-import json
 from typing import Any
+from urllib.parse import quote
 
 import httpx2
+from packaging.utils import canonicalize_name
+
+from pypi_librarian.transport import AsyncTransport, SyncTransport
 
 __all__ = ["AsyncJsonEndpoints", "JsonEndpoints"]
 
 
+def _path(package: str, version: str | None = None) -> str:
+    parts: list[str] = [canonicalize_name(package, validate=True)]
+    if version:
+        parts.append(quote(version, safe=""))
+    return "/".join([*parts, "json"])
+
+
+def _parse(response: httpx2.Response) -> dict[str, Any] | None:
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    data: dict[str, Any] = response.json()
+    return data
+
+
 class JsonEndpoints:
-    """Synchronous PyPI JSON API client backed by ``httpx2.Client``."""
+    """Synchronous JSON API client. Unknown projects and versions give ``None``."""
 
-    def __init__(self, repo_url: str = "https://pypi.org/pypi") -> None:
-        self._client: httpx2.Client | None = None
+    def __init__(
+        self,
+        repo_url: str = "https://pypi.org/pypi",
+        transport: SyncTransport | None = None,
+    ) -> None:
         self.index_url = repo_url.rstrip("/")
-
-    def _get_client(self) -> httpx2.Client:
-        if self._client is None:
-            self._client = httpx2.Client(timeout=30.0)
-        return self._client
-
-    def _session_get(self, *path: str) -> httpx2.Response:
-        url = self.index_url + "/" + "/".join(path)
-        return self._get_client().get(url)
+        self._transport = transport or SyncTransport()
 
     def package_json(self, package: str) -> dict[str, Any] | None:
-        """Return parsed JSON for the latest release, or None if not found."""
-        response = self._session_get(package, "json")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return json.loads(response.text)
-
-    def package_json_as_text(self, package: str) -> str | None:
-        """Return raw JSON text for the latest release, or None if not found."""
-        response = self._session_get(package, "json")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return response.text
+        """Return the latest release's metadata."""
+        return _parse(self._transport.get(f"{self.index_url}/{_path(package)}"))
 
     def package_version_json(self, package: str, version: str) -> dict[str, Any] | None:
-        """Return parsed JSON for a specific version, or None if not found."""
-        response = self._session_get(package, version, "json")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return json.loads(response.text)
-
-    def close(self) -> None:
-        """Close the underlying HTTP client."""
-        if self._client is not None:
-            self._client.close()
-            self._client = None
+        """Return one release's metadata."""
+        url = f"{self.index_url}/{_path(package, version)}"
+        return _parse(self._transport.get(url))
 
 
 class AsyncJsonEndpoints:
-    """Async PyPI JSON API client backed by ``httpx2.AsyncClient``."""
+    """Async JSON API client. Unknown projects and versions give ``None``."""
 
-    def __init__(self, repo_url: str = "https://pypi.org/pypi") -> None:
-        self._client: httpx2.AsyncClient | None = None
+    def __init__(
+        self, transport: AsyncTransport, repo_url: str = "https://pypi.org/pypi"
+    ) -> None:
         self.index_url = repo_url.rstrip("/")
-
-    def _get_client(self) -> httpx2.AsyncClient:
-        if self._client is None:
-            self._client = httpx2.AsyncClient(timeout=30.0)
-        return self._client
-
-    async def _get(self, *path: str) -> httpx2.Response:
-        url = self.index_url + "/" + "/".join(path)
-        return await self._get_client().get(url)
+        self._transport = transport
 
     async def package_json(self, package: str) -> dict[str, Any] | None:
-        """Return parsed JSON for the latest release, or None if not found."""
-        response = await self._get(package, "json")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return json.loads(response.text)
-
-    async def package_json_as_text(self, package: str) -> str | None:
-        """Return raw JSON text for the latest release, or None if not found."""
-        response = await self._get(package, "json")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return response.text
+        """Return the latest release's metadata."""
+        return _parse(await self._transport.get(f"{self.index_url}/{_path(package)}"))
 
     async def package_version_json(
         self, package: str, version: str
     ) -> dict[str, Any] | None:
-        """Return parsed JSON for a specific version, or None if not found."""
-        response = await self._get(package, version, "json")
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return json.loads(response.text)
+        """Return one release's metadata."""
+        url = f"{self.index_url}/{_path(package, version)}"
+        return _parse(await self._transport.get(url))
 
-    async def close(self) -> None:
-        """Close the underlying async HTTP client."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+    async def package_response(
+        self, package: str, etag: str | None = None
+    ) -> httpx2.Response:
+        """Return the raw response, which is a 304 when *etag* is still current."""
+        headers = {"If-None-Match": etag} if etag else None
+        url = f"{self.index_url}/{_path(package)}"
+        return await self._transport.get(url, headers=headers)

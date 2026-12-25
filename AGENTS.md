@@ -10,58 +10,59 @@
   uv run python -m pypi_librarian info requests
   ```
 - Dependencies are managed in `pyproject.toml` under `[project.dependencies]` and `[dependency-groups]`. `uv` resolves and installs them automatically — do not run `pip install` separately.
+- `make check` runs everything CI runs. `make test-live` calls the real services.
+
+## Rules that must hold
+
+- **Be a good citizen of PyPI.** Follow https://docs.pypi.org/api/: serial requests, an
+  identifying `User-Agent`, `ETag` caching, `Retry-After`. Do not raise the defaults in
+  `config.py`, add an unlimited mode, or work around the bot challenge.
+- **All network traffic goes through `transport.py`.** Never create an `httpx2` client or
+  `ServerProxy` elsewhere; a test enforces this. It is what applies the rules above.
+- **XML-RPC stays until PyPI turns it off.** Owner's decision. Do not drop a method because
+  it is deprecated. When PyPI removes one, move it to `xmlrpc_compat.py`.
+- **Services outside pypi.org are opt-in.** The caller names them (`source="clickhouse"`).
+  Never fall back to one silently.
+- **Failures are not empty results.** Raise. Do not return `[]` or `None` for a rate limit,
+  a challenge or a changed format.
 
 ## Testing
 
-- **Unit vs integration**: Integration tests are marked `@pytest.mark.integration` and require live network access to PyPI. Run unit tests only with `-m "not integration"`.
-- **asyncio_mode = "auto"** is set in `pyproject.toml`. Async test functions are detected automatically — you still need `@pytest.mark.asyncio` on async test methods inside classes, but standalone async test functions work without it.
-- **Mocking httpx**: This project uses `httpx`, not `requests`. When mocking HTTP responses, construct real `httpx.Response` objects — they require a `request=` kwarg:
-  ```python
-  httpx.Response(
-      status_code=200,
-      text=body,
-      request=httpx.Request("GET", "https://test/"),
-  )
-  ```
-  Do **not** use `MagicMock()` for HTTP responses — `httpx.Response` has properties that don't work with magic mocks (e.g., `.text` vs `.content` encoding).
-- **Mocking endpoint classes**: The sync endpoint classes (`JsonEndpoints`, `HtmlEndpoints`, `RssEndpoints`) use lazy `httpx.Client` initialization via `_get_client()`. Mock at the method level (`_session_get`, `_fetch`, `_get_client`) rather than trying to patch the httpx module globally.
-- **Mocking async bulk methods**: The `Repository` bulk methods (`get_many_projects_async`, etc.) create their own `AsyncJsonEndpoints` internally. Patch `pypi_librarian.class_repo.AsyncJsonEndpoints` (the class, at the import site) and set `return_value.package_json = AsyncMock(...)`.
+- **Unit vs integration**: integration tests are marked `@pytest.mark.integration` and live
+  in `test/test_live.py`. Run unit tests with `-m "not integration"`.
+- `asyncio_mode = "auto"`: async tests need no marker.
+- **Mock HTTP, not our classes.** Use the `httpx2_mock` fixture (from `httpx2-pytest`) with
+  payloads copied from real replies. An invented payload once hid a crash for months.
+- `conftest.py` gives every test its own HTTP cache and records sleeps in the `sleeps`
+  fixture instead of waiting. The `fast` fixture is a config with the cache off.
 
 ## Architecture
 
-- **Sync-first for single queries**: `JsonEndpoints`, `HtmlEndpoints`, `RssEndpoints` all use sync `httpx.Client`. Callers never need an event loop for simple operations like `repo.get_project("requests")`.
-- **Async for bulk**: `AsyncJsonEndpoints` and `AsyncHtmlEndpoints` exist for concurrent operations. The `Repository` class exposes `_async` methods and sync wrappers that call `run_async()`.
-- **`run_async()` in `utils.py`**: Bridges sync → async. Uses `asyncio.run()` normally, falls back to a thread pool if already inside a running loop (Jupyter, async REPL).
-- **Models are pure dataclasses** in `models.py`. Factory functions (`_project_from_json`, etc.) are private — callers use `Repository` methods.
-- **`lxml` is still used** for HTML parsing (`/simple/` page). It is not being replaced.
-- **XML-RPC** is used for `packages_for_user()` — this is the only reliable way to get user package lists since PyPI blocks HTML scraping of user pages.
+| Module | Role |
+|---|---|
+| `class_repo.py` | `Repository`, the public entry point |
+| `config.py`, `rate_limit.py`, `http_cache.py`, `transport.py` | How requests are made |
+| `json_endpoints.py`, `simple_endpoints.py`, `rss_endpoints.py`, `xmlrpc_endpoints.py` | PyPI's APIs |
+| `local_cache.py`, `warehouses.py`, `ecosystems.py` | Fallback sources |
+| `core_metadata.py`, `models.py`, `errors.py` | Types |
+| `download.py`, `fetch_metadata.py` | Bulk jobs, async inside with sync wrappers |
+| `pypistats.py`, `github.py`, `health.py` | Enrichment |
+| `xmlrpc_compat.py` | Old XML-RPC method names |
 
-## Download & Bulk Operations
+- The request policy is written once, as a generator (`_Transport._cached_get`) that the
+  sync and async transports both drive.
+- The throttle is per host and shared by the whole process.
+- `Project.releases` is loaded on first use from the Index API. Do not go back to the JSON
+  API's `releases` key; PyPI deprecated it.
+- Dependencies are `httpx2` and `packaging`. Do not add `requests`, `lxml` or `tenacity`.
+  Note that it is `httpx2`, not `httpx`.
 
-- **`Downloader`** in `download.py` handles single and bulk file downloads with SHA256 checksum verification, bounded concurrency, and NDJSON checkpoint/resume.
-- **`FetchMetadata`** in `fetch_metadata.py` bulk-fetches JSON metadata files (one `.json` per package). Resume-safe — skips packages whose `.json` already exists.
-- **Rate limiting** in `rate_limit.py`: `AsyncTokenBucket` / `SyncTokenBucket` (default 10 req/s), `RateLimiter` (handles 429 + Retry-After), `retry_on_transient` decorator (tenacity, retries on 429/5xx/timeouts).
-- **Mocking Downloader in tests**: Patch `pypi_librarian.download.AsyncJsonEndpoints` at the import site. For file downloads, mock `_download_file` on the Downloader instance to avoid real HTTP. Use `AsyncMock` for all async methods including `close()`.
-- **Checkpoint files**: `.pypi_checkpoint.ndjson` in the dest directory. Each line is a JSON record with `name`, `version`, `files`, `errors`. The `_Checkpoint` class handles persistence.
+## Docs and releases
 
-## CLI Commands
-
-- `pypi-librarian info <package>` — print metadata
-- `pypi-librarian versions <package>` — list versions
-- `pypi-librarian latest` — newest packages from RSS
-- `pypi-librarian download <package> [--version V] [--dest DIR] [--types ...]` — download one package
-- `pypi-librarian download-many --from-file packages.txt [--dest DIR] [--workers N] [--rate R] [--resume]` — bulk download
-- `pypi-librarian fetch-metadata [--dest DIR] [--limit N] [--from-file names.txt]` — bulk metadata fetch
-
-## Spec & Roadmap
-
-- The canonical spec is `spec/02_spec_final.md`. It contains the phased roadmap.
-- Phase 1 is complete (models, endpoints, Repository, CLI, tests).
-- Phase 2 is complete (httpx/async migration, Downloader, FetchMetadata, rate limiting, bulk CLI).
-- Do not reference or import from deleted modules (`pip_endpoints`, `qypi_endpoints`, `xml_rpc_endpoints`, `yolk_endpoints`).
-
-## Common Pitfalls
-
-- **Don't add `requests` back**: The project migrated from `requests` to `httpx` in Phase 2. The `requests` package is no longer a dependency. If you see old code or tests referencing `requests`, update them to use `httpx`.
-- **`httpx.Response.content` vs `.text`**: When mocking responses for HTML parsing (lxml), you need `.content` (bytes). Use the `content=` kwarg on `httpx.Response` constructor, not `text=`.
-- **Endpoint `close()` methods**: All endpoint classes have a `close()` method. Use it in tests and in long-lived applications, but it's optional for scripts (garbage collection handles it).
+- User documentation is in `docs/`, listed in `zensical.toml`. `docs/changelog.md` is a
+  copy: run `make docs-changelog`.
+- Add changelog entries with `uv run kaclm add -t fixed -m "..."`, written for users. Do not
+  put work logs or verification notes in the README.
+- Releases run in CI. See `docs/releasing.md`. Do not bump versions by hand.
+- After editing a workflow, run `gh actions-lock --no-interactive` and `make actions-check`.
+- `spec/` is history, not a description of the current code.

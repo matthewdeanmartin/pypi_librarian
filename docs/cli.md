@@ -1,205 +1,125 @@
 # CLI Reference
 
-The CLI is available as `pypi-librarian` after installation.
-
 ```
-usage: pypi-librarian [-h] [--version] [--log-level LEVEL] <command> ...
+pypi-librarian [global options] <command> [options]
 ```
 
 ## Global options
 
-| Option | Values | Default | Description |
-|---|---|---|---|
-| `--version` | — | — | Print version and exit |
-| `--log-level` | `DEBUG` `INFO` `WARNING` `ERROR` `CRITICAL` | `WARNING` | Set log verbosity |
+These go before the command.
+
+| Option | Default | Description |
+|---|---|---|
+| `--index-url URL` | `https://pypi.org` | Package index to use |
+| `--contact TEXT` | `PYPI_LIBRARIAN_CONTACT` | Email or URL to send in the `User-Agent` |
+| `--rate R` | `1` | Requests per second to each host. [Public hosts have a ceiling](good-manners.md#going-faster) |
+| `--no-cache` | off | Do not use the HTTP cache |
+| `--log-level LEVEL` | `WARNING` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
+| `--version` | | Print the version and exit |
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success |
-| `1` | Package not found or validation error |
-| `2` | Network error or unexpected exception |
+| `1` | Not found, invalid input, or some downloads failed |
+| `2` | Network failure, rate limit or unavailable source |
 
----
+Results go to standard output. Errors, counts and credits go to standard error.
 
-## `info` — look up a package
+## Looking at one package
 
-Print metadata for the latest version of a package.
-
-```bash
-pypi-librarian info <package>
-```
-
-**Arguments:**
-
-| Argument | Description |
+| Command | Shows |
 |---|---|
-| `package` | PyPI package name (case-insensitive) |
+| `info PACKAGE` | Metadata of the latest release |
+| `versions PACKAGE` | Every version with files, its file count, and whether it is yanked |
+| `owners PACKAGE` | The organization and users who can publish it |
+| `updates PACKAGE` | Its recent releases, from RSS |
+| `metadata PACKAGE` | Core metadata as JSON |
+| `enrich PACKAGE` | [Downloads, GitHub data and a health score](enrichment.md) |
 
-**Output includes:** name, version, summary, author, license, Python requirement, classifiers, and dependencies.
-
-**Examples:**
+`metadata` takes `--version V` (or `-V`), and `--use-local-cache` to look in your uv and pip caches first:
 
 ```bash
-pypi-librarian info requests
-pypi-librarian info "Pillow"
+pypi-librarian metadata flask --version 3.0.0 --use-local-cache
 ```
 
----
+`enrich` takes `--with downloads,github,health` to choose what to fetch, and `--github-token`.
 
-## `versions` — list all versions
+## Looking across PyPI
 
-List every released version of a package with its file count.
+### `latest` and `updates`
+
+`latest` shows newly created projects. `updates` shows recent releases of any project.
+
+### `changed`
 
 ```bash
-pypi-librarian versions <package>
+pypi-librarian changed                    # print the current serial
+pypi-librarian changed --since 45682026   # list projects changed after it
 ```
 
-**Arguments:**
+Each line is a serial and a project name, oldest change first. The current serial goes to standard error; keep it for next time.
 
-| Argument | Description |
-|---|---|
-| `package` | PyPI package name |
-
-**Example:**
+### `user`
 
 ```bash
-pypi-librarian versions flask
+pypi-librarian user matthewdeanmartin
+pypi-librarian user matthewdeanmartin --source ecosystems
 ```
 
----
+Lists the packages a user maintains. `--source` is `xmlrpc` (PyPI, the default) or [`ecosystems`](data-sources.md#packages-by-user-ecosystems).
 
-## `latest` — newest packages on PyPI
-
-Show the most recently published packages from the PyPI RSS feed.
+### `browse` and `search`
 
 ```bash
-pypi-librarian latest
+pypi-librarian browse "Framework :: Flask" "Topic :: Database" --source clickhouse
+pypi-librarian search "static site" --source clickhouse
 ```
 
-No arguments. Returns up to 40 entries by default.
+`browse` finds packages that have all the classifiers. `search` matches names and summaries. PyPI cannot answer these, so `--source` is required: [`clickhouse` or `bigquery`](data-sources.md#finding-packages-clickhouse-and-bigquery).
 
----
+## Downloading
 
-## `download` — download a package
-
-Download distribution files for a single package.
+### `download`
 
 ```bash
-pypi-librarian download <package> [options]
-```
-
-**Arguments:**
-
-| Argument | Description |
-|---|---|
-| `package` | PyPI package name |
-
-**Options:**
-
-| Option | Default | Description |
-|---|---|---|
-| `--version VERSION` | latest | Specific version to download |
-| `--dest DIR` | `.` (current directory) | Directory to write files into |
-| `--types TYPE,...` | `bdist_wheel,sdist` | Comma-separated list of distribution types to fetch |
-
-**Distribution type values:** `bdist_wheel`, `sdist`, `bdist_egg`, `bdist_wininst`
-
-**Examples:**
-
-```bash
-# Download latest wheel + sdist into ./dist
 pypi-librarian download requests --dest ./dist
-
-# Download only the wheel for a specific version
 pypi-librarian download requests --version 2.31.0 --types bdist_wheel
-
-# Download the source distribution only
-pypi-librarian download flask --types sdist --dest /tmp/pkgs
 ```
 
----
-
-## `download-many` — bulk download
-
-Download distribution files for multiple packages concurrently.
+### `download-many`
 
 ```bash
-pypi-librarian download-many --from-file FILE [options]
-```
-
-**Required options:**
-
-| Option | Description |
-|---|---|
-| `--from-file FILE` | Path to a plain-text file with one package name per line |
-
-**Optional options:**
-
-| Option | Default | Description |
-|---|---|---|
-| `--dest DIR` | `.` | Directory to write files into |
-| `--workers N` | `10` | Number of concurrent download workers |
-| `--rate R` | `10` | Maximum requests per second (`0` = unlimited) |
-| `--resume` | off | Resume an interrupted download using the checkpoint file |
-| `--types TYPE,...` | `bdist_wheel,sdist` | Distribution types to fetch |
-
-**Package list file format:**
-
-```
-requests
-flask
-httpx
-# blank lines and lines starting with # are ignored
-```
-
-**Examples:**
-
-```bash
-# Download wheels + sdists for every package in packages.txt
-pypi-librarian download-many --from-file packages.txt --dest ./dist
-
-# Resume an interrupted run
 pypi-librarian download-many --from-file packages.txt --dest ./dist --resume
-
-# Limit to 5 concurrent workers and 5 requests/sec
-pypi-librarian download-many --from-file packages.txt --workers 5 --rate 5
 ```
 
-**Resume behaviour:** The tool writes a checkpoint file (NDJSON) alongside the destination directory. When `--resume` is passed, packages that already have a completed entry in the checkpoint are skipped.
-
----
-
-## `fetch-metadata` — bulk metadata download
-
-Download raw JSON metadata for many packages and save one `.json` file per package.
-
-```bash
-pypi-librarian fetch-metadata [options]
-```
-
-**Options:**
+The file has one package name per line. Blank lines and lines starting with `#` are ignored.
 
 | Option | Default | Description |
 |---|---|---|
-| `--dest DIR` | `metadata` | Directory to write `.json` files into |
-| `--limit N` | `0` (all) | Stop after fetching N packages |
-| `--from-file FILE` | — | Fetch only the packages listed in FILE; if omitted, fetches all packages on PyPI |
-| `--workers N` | `10` | Concurrent fetch workers |
-| `--rate R` | `10` | Maximum requests per second |
+| `--dest DIR` | `.` | Folder to write to, as `<name>/<version>/<file>` |
+| `--types TYPES` | `bdist_wheel,sdist` | File types, or `all` |
+| `--version V` | latest | `download` only |
+| `--workers N` | `1` | `download-many` only. At most 4 on public hosts |
+| `--resume` | off | `download-many` only. Skip packages an earlier `--resume` run finished |
 
-**Examples:**
+### `fetch-metadata`
 
 ```bash
-# Fetch metadata for every package on PyPI (slow — ~600k packages)
-pypi-librarian fetch-metadata --dest ./metadata
-
-# Fetch a specific list
 pypi-librarian fetch-metadata --from-file packages.txt --dest ./metadata
-
-# Test run: first 100 packages only
-pypi-librarian fetch-metadata --limit 100 --dest ./metadata-sample
 ```
 
-**Resume behaviour:** If a `.json` file already exists for a package it is skipped automatically, so re-running the command resumes where it left off.
+Saves one JSON file per package. Run it again to refresh those that changed.
+
+| Option | Default | Description |
+|---|---|---|
+| `--dest DIR` | `metadata` | Folder to write to |
+| `--from-file FILE` | whole index | Packages to fetch |
+| `--limit N` | no limit | Most packages to request in this run |
+| `--workers N` | `1` | At most 4 on public hosts |
+| `--everything` | off | Needed to request the whole index without a limit. [Takes over a week](good-manners.md#large-jobs) |
+
+## `cache`
+
+`cache info` shows where the HTTP cache is and its size. `cache clear` empties it.

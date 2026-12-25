@@ -20,7 +20,7 @@ if stats:
     print(stats.last_month)  # int
 ```
 
-Returns `None` if the package is unknown to pypistats. Stats are updated daily on pypistats.org's side.
+Returns `None` if the package is unknown to pypistats. The service updates daily and asks for at most one request a day per package, so answers are kept for a day. For many packages, it asks you to use BigQuery instead.
 
 ### Direct usage
 
@@ -44,7 +44,7 @@ stats = fetch_download_stats("flask")
 
 ## GitHub enrichment
 
-Fetch public repository metadata for a package. pypi-librarian automatically extracts the GitHub URL from the package's PyPI metadata.
+Fetch public repository metadata for a package. The repository is found from the project's links, such as Source, Repository or Homepage.
 
 ```python
 repo = Repository()
@@ -58,7 +58,7 @@ if github:
     print(github.archived)     # bool
 ```
 
-Returns `None` if the package has no GitHub URL, if the repo is not found, or if the request is rate-limited.
+Returns `None` if the project links to no GitHub repository, or to one that does not exist. Raises `RateLimitedError` when GitHub's hourly limit is used up.
 
 ### Authentication
 
@@ -80,11 +80,8 @@ from pypi_librarian.github import fetch_github_info, fetch_github_info_for_proje
 # If you already have the owner/repo:
 info = fetch_github_info("psf", "requests")
 
-# If you only have PyPI project URLs:
-info = fetch_github_info_for_project(
-    project_url="https://github.com/psf/requests",
-    home_page=None,
-)
+# From a project's metadata:
+info = fetch_github_info_for_project(repo.get_project("requests").info)
 ```
 
 ### `GitHubInfo` fields
@@ -122,7 +119,7 @@ The score combines:
 |---|---|---|
 | `has_summary` | 0.10 | `summary` is non-empty |
 | `has_classifiers` | 0.10 | `classifiers` is non-empty |
-| `has_license` | 0.10 | `license` is non-empty |
+| `has_license` | 0.10 | A license expression, text or classifier is present |
 | `requires_python_recent` | 0.15 | `requires_python` targets Python 3.8+ |
 | `not_yanked` | 0.10 | Latest version is not yanked |
 | `release_cadence` | 0.20 | Has had a release in the past 2 years |
@@ -144,17 +141,11 @@ health = repo.health_score("requests", include_github=False)
 health = repo.health_score("requests", include_downloads=False, include_github=False)
 ```
 
-### Direct usage
+### Scoring data you already have
 
 ```python
-from pypi_librarian.health import score_project
-
-health = score_project(
-    info=project.info,
-    releases_upload_times=[f.upload_time for r in project.releases for f in r.files],
-    stats=stats,    # DownloadStats or None
-    github=github,  # GitHubInfo or None
-)
+project = repo.get_project("requests")
+health = repo.score(project, stats=stats, github=github)   # both optional
 ```
 
 ---
@@ -171,7 +162,7 @@ Shows downloads, GitHub info, and health score for a package.
 
 | Option | Default | Description |
 |---|---|---|
-| `--with SOURCE,...` | `downloads,github,health` | Comma-separated sources to include |
+| `--with SOURCE,...` | `downloads,github,health` | What to show. The health score counts only the other sources listed |
 | `--github-token TOKEN` | env `GITHUB_TOKEN` | GitHub personal-access token |
 
 **Examples:**
@@ -183,9 +174,9 @@ pypi-librarian enrich flask
 # Downloads only
 pypi-librarian enrich flask --with downloads
 
-# Health score only (no external calls except PyPI)
+# Health score from PyPI metadata only
 pypi-librarian enrich flask --with health
 
 # With GitHub auth
-pypi-librarian enrich flask --github-token ghp_abc123
+pypi-librarian enrich flask --github-token "$MY_TOKEN"
 ```

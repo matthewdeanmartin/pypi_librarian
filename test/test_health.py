@@ -109,8 +109,14 @@ def test_score_no_classifiers() -> None:
     assert any("classifier" in n.lower() for n in result.notes)
 
 
+def test_modern_license_expression_counts() -> None:
+    """PEP 639 packages leave ``license`` empty."""
+    info = _make_info(license=None, classifiers=(), license_expression="MIT")
+    assert score_project(info).components["has_license"] > 0
+
+
 def test_score_no_license() -> None:
-    info = _make_info(license=None)
+    info = _make_info(license=None, classifiers=("Topic :: Utilities",))
     result = score_project(info, releases_upload_times=[_recent_ts()])
     assert result.score < 1.0
     assert any("license" in n.lower() for n in result.notes)

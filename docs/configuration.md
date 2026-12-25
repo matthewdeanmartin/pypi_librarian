@@ -1,121 +1,54 @@
 # Configuration
 
-pypi-librarian has no config file. All settings are passed as constructor arguments or CLI flags.
+There is no configuration file. Settings are arguments, command line options or environment variables.
 
----
-
-## Custom PyPI mirror
-
-Point `Repository` at any PyPI-compatible index:
+## `HttpConfig`
 
 ```python
-from pypi_librarian import Repository
+from pypi_librarian import HttpConfig, Repository
 
-repo = Repository(base_url="https://my-internal-pypi.example.com")
-project = repo.get_project("my-private-package")
+repo = Repository(config=HttpConfig(contact="you@example.com", rate=2))
 ```
 
-The `base_url` is used as the root for all API calls (`/pypi/<name>/json`, `/simple/`, `/rss/`, etc.).
+| Setting | Default | Description |
+|---|---|---|
+| `contact` | `PYPI_LIBRARIAN_CONTACT` | Email or URL added to the `User-Agent` |
+| `rate` | `1.0` | Requests per second to each host. [Public hosts have a ceiling](good-manners.md#going-faster) |
+| `use_cache` | `True` | Keep responses on disk |
+| `cache_dir` | See below | Where to keep them |
+| `max_retries` | `3` | Extra attempts after a 429, a 5xx or a lost connection |
+| `max_wait` | `120` | Longest pause, in seconds, to accept from a server |
+| `timeout` | `60` | Seconds before a request fails |
 
----
+## Environment variables
 
-## Concurrency
+| Variable | Used for |
+|---|---|
+| `PYPI_LIBRARIAN_CONTACT` | Default `contact` |
+| `PYPI_LIBRARIAN_CACHE_DIR` | Default `cache_dir` |
+| `GITHUB_TOKEN` | GitHub requests in [Enrichment](enrichment.md) |
+| `UV_CACHE_DIR`, `PIP_CACHE_DIR` | Finding [local caches](data-sources.md#your-own-uv-and-pip-caches) |
 
-`max_concurrency` controls the maximum number of simultaneous HTTP requests made by async bulk methods:
+## HTTP cache
+
+| System | Location |
+|---|---|
+| Windows | `%LOCALAPPDATA%\pypi-librarian\cache` |
+| macOS | `~/Library/Caches/pypi-librarian` |
+| Linux | `$XDG_CACHE_HOME/pypi-librarian`, or `~/.cache/pypi-librarian` |
+
+Entries are deleted about 30 days after they were last fetched or revalidated. Requests with a token are never cached. See it with `pypi-librarian cache info`, and empty it with `pypi-librarian cache clear`.
+
+## Another index
 
 ```python
-repo = Repository(max_concurrency=20)  # default is 10
+repo = Repository(base_url="https://pypi.example.com")
 ```
 
-For downloads and metadata fetching, use `DownloadPolicy.max_workers` or `FetchMetadata(max_workers=...)`:
+The index needs PyPI's URL layout. Name listing and versions need the JSON form of the Index API ([PEP 691](https://peps.python.org/pep-0691/)). An index without serials reports every project as serial 0, so `changed_since` finds nothing there.
 
-```python
-from pypi_librarian.download import DownloadPolicy
-
-policy = DownloadPolicy(max_workers=20)
-```
-
----
-
-## Rate limiting
-
-All bulk operations use a token-bucket rate limiter. The default is **10 requests per second**.
-
-```python
-from pypi_librarian.download import DownloadPolicy
-
-# Slow down to 2 req/s to be extra polite
-policy = DownloadPolicy(rate_limit=2.0)
-
-# No limit (use with caution)
-policy = DownloadPolicy(rate_limit=0)
-```
-
-The rate limiter also handles `Retry-After` headers automatically.
-
-From the CLI:
-
-```bash
-pypi-librarian download-many --from-file packages.txt --rate 5
-```
-
----
-
-## Distribution types
-
-Control which file types are downloaded:
-
-```python
-from pypi_librarian.download import DownloadPolicy
-
-# Wheels only
-policy = DownloadPolicy(file_types=["bdist_wheel"])
-
-# Source distributions only
-policy = DownloadPolicy(file_types=["sdist"])
-
-# Everything
-policy = DownloadPolicy(file_types=["bdist_wheel", "sdist", "bdist_egg"])
-```
-
-From the CLI:
-
-```bash
-pypi-librarian download requests --types bdist_wheel
-pypi-librarian download-many --from-file pkgs.txt --types bdist_wheel,sdist
-```
-
----
-
-## Checksum verification
-
-SHA-256 verification is **on by default**. Disable it only if you have a specific reason:
-
-```python
-policy = DownloadPolicy(verify_checksums=False)
-```
-
----
+`browse`, `search`, download counts and ecosyste.ms always describe pypi.org.
 
 ## Logging
 
-pypi-librarian uses the standard `logging` module. The logger name is `pypi_librarian`.
-
-**From Python:**
-
-```python
-import logging
-
-logging.basicConfig(level=logging.DEBUG)
-# or target just pypi-librarian:
-logging.getLogger("pypi_librarian").setLevel(logging.DEBUG)
-```
-
-**From the CLI:**
-
-```bash
-pypi-librarian --log-level DEBUG info requests
-pypi-librarian --log-level INFO download-many --from-file packages.txt
-```
-
-Available levels: `DEBUG`, `INFO`, `WARNING` (default), `ERROR`, `CRITICAL`.
+The logger is `pypi_librarian`. At `WARNING` it reports pauses and retries.

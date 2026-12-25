@@ -1,28 +1,34 @@
-# coding=utf-8
 """
 pypi-librarian — CLI for querying PyPI metadata and downloading packages.
 
 Usage examples::
 
     pypi-librarian info requests
-    pypi-librarian versions requests
-    pypi-librarian latest
+    pypi-librarian metadata requests --version 2.32.3
     pypi-librarian download requests --dest ./packages
-    pypi-librarian download-many --from-file packages.txt --dest ./packages
-    pypi-librarian fetch-metadata --dest ./metadata --limit 100
+    pypi-librarian changed --since 45682026
+    pypi-librarian browse "Framework :: Flask" --source clickhouse
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
-from typing import Sequence
+from collections.abc import Sequence
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import httpx2
 
 from pypi_librarian._version import __version__
 from pypi_librarian.class_repo import Repository
-from pypi_librarian.download import Downloader, DownloadPolicy
-from pypi_librarian.fetch_metadata import FetchMetadata
+from pypi_librarian.config import DEFAULT_RATE, DEFAULT_WORKERS, HttpConfig
+from pypi_librarian.download import DownloadPolicy, DownloadResult
+from pypi_librarian.errors import PypiLibrarianError
+from pypi_librarian.http_cache import HttpCache
+from pypi_librarian.warehouses import WarehouseHit
 
 __all__ = ["main"]
 
@@ -40,9 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Query PyPI package metadata and download distributions.",
     )
     parser.add_argument(
-        "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
+        "--version", action="version", version=f"%(prog)s {__version__}"
     )
     parser.add_argument(
         "--log-level",
@@ -51,112 +55,128 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="LEVEL",
         help="Logging verbosity (default: WARNING).",
     )
+    parser.add_argument(
+        "--index-url",
+        default="https://pypi.org",
+        help="Package index to use (default: https://pypi.org).",
+    )
+    parser.add_argument(
+        "--contact",
+        help="Email or URL to send in the User-Agent (or PYPI_LIBRARIAN_CONTACT).",
+    )
+    parser.add_argument(
+        "--rate",
+        type=float,
+        default=DEFAULT_RATE,
+        help=f"Requests per second to each host (default: {DEFAULT_RATE:g}).",
+    )
+    parser.add_argument(
+        "--no-cache", action="store_true", help="Do not use the HTTP cache."
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # info
-    info_p = sub.add_parser("info", help="Print metadata for a package.")
-    info_p.add_argument("package", help="Package name on PyPI.")
+    def command(name: str, help_text: str) -> argparse.ArgumentParser:
+        return sub.add_parser(name, help=help_text, description=help_text)
 
-    # versions
-    ver_p = sub.add_parser("versions", help="List all versions of a package.")
-    ver_p.add_argument("package", help="Package name on PyPI.")
+    def package_command(name: str, help_text: str) -> argparse.ArgumentParser:
+        found = command(name, help_text)
+        found.add_argument("package", help="Package name on PyPI.")
+        return found
 
-    # latest
-    sub.add_parser("latest", help="Show newest packages from the RSS feed.")
+    package_command("info", "Print metadata for a package.")
+    package_command("versions", "List all versions of a package.")
+    package_command("owners", "Show who can publish a package.")
 
-    # download
-    dl_p = sub.add_parser("download", help="Download distribution files for a package.")
-    dl_p.add_argument("package", help="Package name on PyPI.")
-    dl_p.add_argument(
-        "--version",
-        "-V",
-        dest="pkg_version",
-        default=None,
-        help="Specific version to download (default: latest).",
-    )
-    dl_p.add_argument("--dest", default=".", help="Destination directory (default: .).")
-    dl_p.add_argument(
-        "--types",
-        default="bdist_wheel,sdist",
-        help="Comma-separated file types (default: bdist_wheel,sdist).",
-    )
-
-    # download-many
-    dm_p = sub.add_parser("download-many", help="Download files for multiple packages.")
-    dm_p.add_argument(
-        "--from-file",
-        required=True,
-        dest="from_file",
-        help="Text file with one package name per line.",
-    )
-    dm_p.add_argument("--dest", default=".", help="Destination directory (default: .).")
-    dm_p.add_argument(
-        "--workers",
-        type=int,
-        default=10,
-        help="Max concurrent downloads (default: 10).",
-    )
-    dm_p.add_argument(
-        "--rate",
-        type=float,
-        default=10.0,
-        help="Max requests per second (default: 10).",
-    )
-    dm_p.add_argument(
-        "--resume",
+    meta = package_command("metadata", "Print a release's core metadata as JSON.")
+    meta.add_argument("--version", "-V", dest="pkg_version", help="Default: latest.")
+    meta.add_argument(
+        "--use-local-cache",
         action="store_true",
-        help="Resume from checkpoint, skip already-downloaded packages.",
-    )
-    dm_p.add_argument(
-        "--types",
-        default="bdist_wheel,sdist",
-        help="Comma-separated file types (default: bdist_wheel,sdist).",
+        help="Look in this machine's uv and pip caches first.",
     )
 
-    # fetch-metadata
-    fm_p = sub.add_parser(
-        "fetch-metadata", help="Fetch JSON metadata for packages into a directory."
-    )
-    fm_p.add_argument(
-        "--dest", default="metadata", help="Destination directory (default: metadata)."
-    )
-    fm_p.add_argument(
-        "--limit", type=int, default=0, help="Max packages to fetch (default: 0 = all)."
-    )
-    fm_p.add_argument(
-        "--workers", type=int, default=10, help="Max concurrent requests (default: 10)."
-    )
-    fm_p.add_argument(
-        "--rate",
-        type=float,
-        default=10.0,
-        help="Max requests per second (default: 10).",
-    )
-    fm_p.add_argument(
-        "--from-file",
-        dest="from_file",
-        default=None,
-        help="Text file with package names (default: use /simple/).",
+    user = command("user", "List the packages a PyPI user maintains.")
+    user.add_argument("user", help="PyPI username.")
+    user.add_argument(
+        "--source",
+        choices=["xmlrpc", "ecosystems"],
+        default="xmlrpc",
+        help="xmlrpc asks PyPI (default); ecosystems asks ecosyste.ms.",
     )
 
-    # enrich
-    enrich_p = sub.add_parser("enrich", help="Show enrichment data for a package.")
-    enrich_p.add_argument("package", help="Package name on PyPI.")
-    enrich_p.add_argument(
+    command("latest", "Show newest packages from the RSS feed.")
+    updates = command("updates", "Show recent releases from the RSS feed.")
+    updates.add_argument("package", nargs="?", help="Only this package.")
+
+    changed = command("changed", "List projects changed since a serial.")
+    changed.add_argument(
+        "--since", type=int, help="Omit to print only the current serial."
+    )
+
+    for name, argument, help_text in (
+        ("browse", "classifier", "Find packages that have all the given classifiers."),
+        ("search", "text", "Find packages by text in their name or summary."),
+    ):
+        find = command(name, help_text + " Uses a dataset outside pypi.org.")
+        find.add_argument(argument, nargs="+" if name == "browse" else None)
+        find.add_argument(
+            "--source",
+            choices=["clickhouse", "bigquery"],
+            required=True,
+            help="clickhouse is free and some days behind; bigquery is PyPI's "
+            "official dataset and needs a Google Cloud account.",
+        )
+
+    download = package_command("download", "Download files for a package.")
+    download.add_argument(
+        "--version", "-V", dest="pkg_version", help="Default: latest."
+    )
+    many = command("download-many", "Download files for multiple packages.")
+    many.add_argument(
+        "--from-file", required=True, help="Text file with one package per line."
+    )
+    many.add_argument(
+        "--resume", action="store_true", help="Skip packages already completed."
+    )
+    fetch = command("fetch-metadata", "Save or refresh JSON metadata in a folder.")
+    fetch.add_argument("--from-file", help="Text file with one package per line.")
+    fetch.add_argument(
+        "--limit", type=int, default=0, help="Most packages to request (default: all)."
+    )
+    fetch.add_argument(
+        "--everything",
+        action="store_true",
+        help="Confirm requesting every project on the index. Takes days.",
+    )
+    for bulk in (download, many):
+        bulk.add_argument("--dest", default=".", help="Folder (default: .).")
+        bulk.add_argument(
+            "--types",
+            default="bdist_wheel,sdist",
+            help="Comma-separated file types (default: bdist_wheel,sdist).",
+        )
+    fetch.add_argument("--dest", default="metadata", help="Folder (default: metadata).")
+    for bulk in (many, fetch):
+        bulk.add_argument(
+            "--workers",
+            type=int,
+            default=DEFAULT_WORKERS,
+            help=f"Concurrent requests (default: {DEFAULT_WORKERS}, public limit: 4).",
+        )
+
+    enrich = package_command("enrich", "Show downloads, GitHub data and health.")
+    enrich.add_argument(
         "--with",
         dest="sources",
         default="downloads,github,health",
-        help="Comma-separated enrichment sources: downloads, github, health "
-        "(default: downloads,github,health).",
+        help="Any of downloads, github, health (default: all). Health counts only "
+        "the other sources listed.",
     )
-    enrich_p.add_argument(
-        "--github-token",
-        dest="github_token",
-        default=None,
-        help="GitHub personal-access token (overrides GITHUB_TOKEN env var).",
-    )
+    enrich.add_argument("--github-token", help="Overrides GITHUB_TOKEN.")
 
+    cache = command("cache", "Show or empty the HTTP cache.")
+    cache.add_argument("action", choices=["info", "clear"])
     return parser
 
 
@@ -166,170 +186,183 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_info(args: argparse.Namespace, repo: Repository) -> int:
-    try:
-        project = repo.get_project(args.package)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        logger.debug("Unexpected error", exc_info=True)
-        print(f"Network error: {exc}", file=sys.stderr)
-        return 2
-
-    info = project.info
-    print(f"Name:           {info.name}")
-    print(f"Version:        {info.version}")
-    print(f"Summary:        {info.summary or '(none)'}")
-    print(f"Author:         {info.author or '(none)'}")
-    print(f"Author email:   {info.author_email or '(none)'}")
-    print(f"License:        {info.license or '(none)'}")
-    print(f"Requires Python:{info.requires_python or '(none)'}")
-    print(f"Project URL:    {info.project_url or info.home_page or '(none)'}")
-    if info.classifiers:
-        print("Classifiers:")
-        for c in info.classifiers:
-            print(f"  {c}")
-    if info.requires_dist:
-        print("Requires:")
-        for dep in info.requires_dist:
-            print(f"  {dep}")
+    info = repo.get_project(args.package).info
+    print(f"Name:            {info.name}")
+    print(f"Version:         {info.version}")
+    print(f"Summary:         {info.summary or '(none)'}")
+    print(f"Author:          {info.author or '(none)'}")
+    print(f"Author email:    {info.author_email or '(none)'}")
+    print(f"License:         {info.license_expression or info.license or '(none)'}")
+    print(f"Requires Python: {info.requires_python or '(none)'}")
+    print(f"Project URL:     {info.project_url or info.home_page or '(none)'}")
+    for title, values in (
+        ("Classifiers", info.classifiers),
+        ("Requires", info.requires_dist),
+    ):
+        if values:
+            print(f"{title}:")
+            for value in values:
+                print(f"  {value}")
     if info.yanked:
         print(f"YANKED: {info.yanked_reason or '(no reason given)'}")
     return 0
 
 
 def _cmd_versions(args: argparse.Namespace, repo: Repository) -> int:
-    try:
-        project = repo.get_project(args.package)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        logger.debug("Unexpected error", exc_info=True)
-        print(f"Network error: {exc}", file=sys.stderr)
-        return 2
+    project = repo.get_simple_project(args.package)
+    if project.status != "active":
+        print(
+            f"Project is {project.status}: {project.status_reason or ''}".rstrip(": ")
+        )
+    for release in project.releases():
+        count = len(release.files)
+        yanked = "  yanked" if count and all(f.yanked for f in release.files) else ""
+        print(f"{release.version}  ({count} file{'s' if count != 1 else ''}){yanked}")
+    return 0
 
-    for release in project.releases:
-        file_count = len(release.files)
-        print(f"{release.version}  ({file_count} file{'s' if file_count != 1 else ''})")
+
+def _cmd_owners(args: argparse.Namespace, repo: Repository) -> int:
+    ownership = repo.get_ownership(args.package)
+    if ownership.organization:
+        print(f"Organization: {ownership.organization}")
+    for role, user in ownership.roles:
+        print(f"{role}: {user}")
+    return 0
+
+
+def _cmd_metadata(args: argparse.Namespace, repo: Repository) -> int:
+    found = repo.get_core_metadata(
+        args.package, args.pkg_version, use_local_cache=args.use_local_cache
+    )
+    data = asdict(found)
+    del data["raw"]
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+def _cmd_user(args: argparse.Namespace, repo: Repository) -> int:
+    user = repo.get_user(args.user, source=args.source)
+    if not user.packages:
+        print(f"No packages found for {args.user}", file=sys.stderr)
+        return 1
+    for name in sorted(user.packages, key=str.lower):
+        print(f"{name}  ({user.roles.get(name) or 'role unknown'})")
+    if args.source == "ecosystems":
+        print("Data from ecosyste.ms, CC BY-SA 4.0", file=sys.stderr)
     return 0
 
 
 def _cmd_latest(_args: argparse.Namespace, repo: Repository) -> int:
-    try:
-        packages = repo.newest_packages()
-    except Exception as exc:
-        logger.debug("Unexpected error", exc_info=True)
-        print(f"Network error: {exc}", file=sys.stderr)
-        return 2
-
-    for pkg in packages:
-        print(f"{pkg.title}")
-        print(f"  {pkg.link}")
-        if pkg.description:
-            print(f"  {pkg.description}")
+    for package in repo.newest_packages():
+        print(package.title)
+        print(f"  {package.link}")
+        if package.description:
+            print(f"  {package.description}")
     return 0
 
 
-def _cmd_download(args: argparse.Namespace, _repo: Repository) -> int:
-    file_types = [t.strip() for t in args.types.split(",")]
-    policy = DownloadPolicy(file_types=file_types)
-    dl = Downloader(dest_dir=args.dest, policy=policy)
+def _cmd_updates(args: argparse.Namespace, repo: Repository) -> int:
+    if args.package:
+        releases = repo.project_updates(args.package)
+    else:
+        releases = repo.latest_updates()
+    for release in releases:
+        print(f"{release.title}  {release.published}")
+    return 0
 
-    try:
-        result = dl.download_one_sync(args.package, args.pkg_version)
-    except Exception as exc:
-        logger.debug("Unexpected error", exc_info=True)
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
 
-    if result.errors:
-        for err in result.errors:
-            print(f"  ERROR: {err}", file=sys.stderr)
-    for f in result.files:
-        print(f"  Downloaded: {f}")
-    for s in result.skipped:
-        print(f"  Skipped: {s}")
+def _cmd_changed(args: argparse.Namespace, repo: Repository) -> int:
+    index = repo.get_index()
+    if args.since is not None:
+        for name, serial in index.changed_since(args.since).items():
+            print(f"{serial}  {name}")
+    print(f"Current serial: {index.last_serial}", file=sys.stderr)
+    return 0
 
+
+def _print_hits(hits: list[WarehouseHit], source: str) -> int:
+    for hit in hits:
+        print(f"{hit.name} {hit.version}  {hit.summary}".rstrip())
+    print(f"{len(hits)} packages, from {source}", file=sys.stderr)
+    return 0
+
+
+def _cmd_browse(args: argparse.Namespace, repo: Repository) -> int:
+    return _print_hits(repo.browse(args.classifier, source=args.source), args.source)
+
+
+def _cmd_search(args: argparse.Namespace, repo: Repository) -> int:
+    return _print_hits(repo.search(args.text, source=args.source), args.source)
+
+
+def _policy(args: argparse.Namespace, workers: int = DEFAULT_WORKERS) -> DownloadPolicy:
+    types = [t.strip() for t in args.types.split(",")]
+    return DownloadPolicy(file_types=types, max_workers=workers)
+
+
+def _print_result(result: DownloadResult) -> None:
+    for error in result.errors:
+        print(f"  {result.name}: ERROR: {error}", file=sys.stderr)
+    for path in result.files:
+        print(f"  {result.name}: {path}")
+    for skipped in result.skipped:
+        print(f"  {result.name}: skipped {skipped}")
+
+
+def _cmd_download(args: argparse.Namespace, repo: Repository) -> int:
+    result = repo.download(args.package, args.pkg_version, args.dest, _policy(args))
+    _print_result(result)
     print(
-        f"\n{result.name} {result.version}: "
-        f"{len(result.files)} downloaded, {len(result.skipped)} skipped, "
-        f"{len(result.errors)} errors"
+        f"\n{result.name} {result.version}: {len(result.files)} downloaded, "
+        f"{len(result.skipped)} skipped, {len(result.errors)} errors"
     )
-    return 1 if result.errors and not result.files else 0
+    return 1 if result.errors else 0
 
 
-def _cmd_download_many(args: argparse.Namespace, _repo: Repository) -> int:
-    try:
-        with open(args.from_file, encoding="utf-8") as f:
-            names = [
-                line.strip() for line in f if line.strip() and not line.startswith("#")
-            ]
-    except FileNotFoundError:
-        print(f"Error: file not found: {args.from_file}", file=sys.stderr)
-        return 1
-
+def _read_names(path: str) -> list[str]:
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    names = [line.strip() for line in lines]
+    names = [name for name in names if name and not name.startswith("#")]
     if not names:
-        print("No packages in file.", file=sys.stderr)
-        return 1
+        raise ValueError(f"No packages in {path}")
+    return names
 
-    file_types = [t.strip() for t in args.types.split(",")]
-    policy = DownloadPolicy(
-        file_types=file_types,
-        max_workers=args.workers,
-        rate_limit=args.rate,
+
+def _cmd_download_many(args: argparse.Namespace, repo: Repository) -> int:
+    results = repo.download_many(
+        _read_names(args.from_file),
+        args.dest,
+        _policy(args, args.workers),
+        resume=args.resume,
     )
-    dl = Downloader(dest_dir=args.dest, policy=policy)
-
-    try:
-        if args.resume:
-            results = dl.go_or_resume_sync(names)
-        else:
-            results = dl.download_many_sync(names)
-    except Exception as exc:
-        logger.debug("Unexpected error", exc_info=True)
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-
-    total_files = 0
-    total_errors = 0
-    for r in results:
-        total_files += len(r.files)
-        total_errors += len(r.errors)
-        if r.errors:
-            for err in r.errors:
-                print(f"  {r.name}: ERROR: {err}", file=sys.stderr)
-        if r.files:
-            for fp in r.files:
-                print(f"  {r.name}: {fp}")
-
+    for result in results:
+        _print_result(result)
+    errors = sum(len(r.errors) for r in results)
     print(
-        f"\n{len(results)} packages, {total_files} files downloaded, "
-        f"{total_errors} errors"
+        f"\n{len(results)} packages, {sum(len(r.files) for r in results)} files "
+        f"downloaded, {errors} errors"
     )
+    return 1 if errors else 0
+
+
+def _cmd_fetch_metadata(args: argparse.Namespace, repo: Repository) -> int:
+    names = _read_names(args.from_file) if args.from_file else None
+    count = repo.fetch_metadata(args.dest, names, args.limit, args.everything)
+    print(f"Wrote metadata for {count} new or changed packages into {args.dest}")
     return 0
 
 
 def _cmd_enrich(args: argparse.Namespace, repo: Repository) -> int:
     sources = {s.strip() for s in args.sources.split(",")}
-    token = args.github_token
-
-    try:
-        project = repo.get_project(args.package)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        logger.debug("Unexpected error", exc_info=True)
-        print(f"Network error: {exc}", file=sys.stderr)
-        return 2
-
+    unknown = sources - {"downloads", "github", "health"}
+    if unknown:
+        raise ValueError(f"Unknown enrichment: {', '.join(sorted(unknown))}")
+    project = repo.get_project(args.package)
     print(f"Package: {project.info.name}  {project.info.version}")
 
+    stats = github = None
     if "downloads" in sources:
-        from pypi_librarian.pypistats import fetch_download_stats
-
-        stats = fetch_download_stats(args.package)
+        stats = repo.get_download_stats(args.package)
         if stats is None:
             print("\nDownload stats: not available on pypistats")
         else:
@@ -339,86 +372,35 @@ def _cmd_enrich(args: argparse.Namespace, repo: Repository) -> int:
             print(f"  Last month: {stats.last_month:,}")
 
     if "github" in sources:
-        from pypi_librarian.github import fetch_github_info_for_project
-
-        gh = fetch_github_info_for_project(
-            project.info.project_url, project.info.home_page, token=token
-        )
-        if gh is None:
-            print("\nGitHub: no GitHub URL found or not accessible")
+        github = repo.get_github_info(args.package, token=args.github_token)
+        if github is None:
+            print("\nGitHub: no repository found")
         else:
-            print(f"\nGitHub ({gh.owner}/{gh.repo}):")
-            print(f"  Stars:       {gh.stars:,}")
-            print(f"  Forks:       {gh.forks:,}")
-            print(f"  Open issues: {gh.open_issues:,}")
-            print(f"  Last push:   {gh.last_push or '(unknown)'}")
-            if gh.archived:
+            print(f"\nGitHub ({github.owner}/{github.repo}):")
+            print(f"  Stars:       {github.stars:,}")
+            print(f"  Forks:       {github.forks:,}")
+            print(f"  Open issues: {github.open_issues:,}")
+            print(f"  Last push:   {github.last_push or '(unknown)'}")
+            if github.archived:
                 print("  ** ARCHIVED **")
 
     if "health" in sources:
-        from pypi_librarian.github import fetch_github_info_for_project
-        from pypi_librarian.health import score_project
-        from pypi_librarian.pypistats import fetch_download_stats
-
-        upload_times = [
-            f.upload_time
-            for release in project.releases
-            for f in release.files
-            if f.upload_time
-        ]
-        dl_stats = (
-            fetch_download_stats(args.package) if "downloads" not in sources else None
-        )
-        gh_data = (
-            fetch_github_info_for_project(
-                project.info.project_url, project.info.home_page, token=token
-            )
-            if "github" not in sources
-            else None
-        )
-        health = score_project(
-            project.info,
-            releases_upload_times=upload_times,
-            stats=dl_stats,
-            github=gh_data,
-        )
+        health = repo.score(project, stats=stats, github=github)
         print(f"\nHealth score: {health.score:.2f} / 1.00")
         if health.notes:
             print("  Issues:")
             for note in health.notes:
                 print(f"    - {note}")
-
     return 0
 
 
-def _cmd_fetch_metadata(args: argparse.Namespace, _repo: Repository) -> int:
-    names = None
-    if args.from_file:
-        try:
-            with open(args.from_file, encoding="utf-8") as f:
-                names = [
-                    line.strip()
-                    for line in f
-                    if line.strip() and not line.startswith("#")
-                ]
-        except FileNotFoundError:
-            print(f"Error: file not found: {args.from_file}", file=sys.stderr)
-            return 1
-
-    fm = FetchMetadata(
-        dest_dir=args.dest,
-        limit=args.limit,
-        max_workers=args.workers,
-        rate_limit=args.rate,
-    )
-    try:
-        count = fm.run(names)
-    except Exception as exc:
-        logger.debug("Unexpected error", exc_info=True)
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-
-    print(f"Fetched metadata for {count} packages into {args.dest}")
+def _cmd_cache(args: argparse.Namespace, repo: Repository) -> int:
+    cache = HttpCache(repo.config.cache_dir)
+    if args.action == "clear":
+        print(f"Removed {cache.clear()} entries from {cache.directory}")
+    else:
+        entries, size = cache.size()
+        print(f"{cache.directory}: {entries} entries, {size / 1e6:.1f} MB")
     return 0
 
 
@@ -426,31 +408,55 @@ def _cmd_fetch_metadata(args: argparse.Namespace, _repo: Repository) -> int:
 # Entry point
 # ---------------------------------------------------------------------------
 
+_HANDLERS = {
+    "info": _cmd_info,
+    "versions": _cmd_versions,
+    "owners": _cmd_owners,
+    "metadata": _cmd_metadata,
+    "user": _cmd_user,
+    "latest": _cmd_latest,
+    "updates": _cmd_updates,
+    "changed": _cmd_changed,
+    "browse": _cmd_browse,
+    "search": _cmd_search,
+    "download": _cmd_download,
+    "download-many": _cmd_download_many,
+    "fetch-metadata": _cmd_fetch_metadata,
+    "enrich": _cmd_enrich,
+    "cache": _cmd_cache,
+}
+
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    """Run the CLI. Returns 0 on success, 1 for a bad request, 2 for a failure."""
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(levelname)s %(name)s: %(message)s",
     )
+    # httpx2 logs every request at INFO, which drowns out our own messages.
+    logging.getLogger("httpx2").setLevel(max(logging.WARNING, logging.root.level))
+    if isinstance(sys.stdout.encoding, str) and hasattr(sys.stdout, "reconfigure"):
+        # Summaries hold any character; a legacy Windows console cannot print them all.
+        sys.stdout.reconfigure(errors="replace")
 
-    repo = Repository()
-
-    handlers = {
-        "info": _cmd_info,
-        "versions": _cmd_versions,
-        "latest": _cmd_latest,
-        "download": _cmd_download,
-        "download-many": _cmd_download_many,
-        "fetch-metadata": _cmd_fetch_metadata,
-        "enrich": _cmd_enrich,
-    }
-    handler = handlers.get(args.command)
-    if handler is None:
-        parser.print_help()
+    repo = None
+    try:
+        config = HttpConfig(rate=args.rate, use_cache=not args.no_cache)
+        if args.contact:
+            config = replace(config, contact=args.contact)
+        repo = Repository(args.index_url, getattr(args, "workers", 1), config)
+        return _HANDLERS[args.command](args, repo)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
-    return handler(args, repo)
+    except (PypiLibrarianError, httpx2.HTTPError, OSError) as exc:
+        logger.debug("Command failed", exc_info=True)
+        print(f"Error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if repo is not None:
+            repo.close()
 
 
 if __name__ == "__main__":

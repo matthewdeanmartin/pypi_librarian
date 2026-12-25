@@ -1,85 +1,55 @@
-# coding=utf-8
-"""
-PyPI RSS feed endpoints.
+"""PyPI RSS feeds, the recommended way to poll for new projects and releases.
 
-Newest packages (brand-new projects):
-  https://pypi.org/rss/packages.xml
-
-Latest updates (new releases of existing projects):
-  https://pypi.org/rss/updates.xml
+Docs: https://docs.pypi.org/api/feeds/
 """
 
 from __future__ import annotations
 
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # nosec B405 - feeds come from the chosen index
 
-import httpx2
+from packaging.utils import canonicalize_name
 
+from pypi_librarian.errors import NotFoundError
 from pypi_librarian.models import (
     NewPackage,
     NewRelease,
     _new_package_from_rss_item,
     _new_release_from_rss_item,
 )
+from pypi_librarian.transport import SyncTransport
 
 __all__ = ["RssEndpoints"]
 
-_NEWEST_URL = "https://pypi.org/rss/packages.xml"
-_UPDATES_URL = "https://pypi.org/rss/updates.xml"
-
 
 class RssEndpoints:
-    """Typed wrappers around the PyPI RSS feeds."""
+    """Typed wrappers around the feeds."""
 
-    def __init__(self) -> None:
-        self._client: httpx2.Client | None = None
-
-    def _get_client(self) -> httpx2.Client:
-        if self._client is None:
-            self._client = httpx2.Client(timeout=30.0)
-        return self._client
+    def __init__(
+        self,
+        base_url: str = "https://pypi.org",
+        transport: SyncTransport | None = None,
+    ) -> None:
+        self.rss_url = base_url.rstrip("/") + "/rss"
+        self._transport = transport or SyncTransport()
 
     def newest_packages(self) -> list[NewPackage]:
-        """Return typed items from the newest-packages feed."""
-        text = self._fetch(_NEWEST_URL)
-        return self._parse_new_packages(text)
+        """Projects created recently."""
+        return [_new_package_from_rss_item(i) for i in self._items("packages.xml")]
 
     def latest_updates(self) -> list[NewRelease]:
-        """Return typed items from the latest-updates feed."""
-        text = self._fetch(_UPDATES_URL)
-        return self._parse_new_releases(text)
+        """Releases of any project, newest first."""
+        return [_new_release_from_rss_item(i) for i in self._items("updates.xml")]
 
-    def newest_packages_raw(self) -> str:
-        """Return the raw RSS XML text for the newest-packages feed."""
-        return self._fetch(_NEWEST_URL)
+    def project_releases(self, name: str) -> list[NewRelease]:
+        """Recent releases of one project."""
+        normal = canonicalize_name(name, validate=True)
+        items = self._items(f"project/{normal}/releases.xml")
+        return [_new_release_from_rss_item(item) for item in items]
 
-    def latest_updates_raw(self) -> str:
-        """Return the raw RSS XML text for the latest-updates feed."""
-        return self._fetch(_UPDATES_URL)
-
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
-
-    def _fetch(self, url: str) -> str:
-        response = self._get_client().get(url)
+    def _items(self, path: str) -> list[ET.Element]:
+        response = self._transport.get(f"{self.rss_url}/{path}")
+        if response.status_code == 404:
+            raise NotFoundError(f"No feed at {self.rss_url}/{path}")
         response.raise_for_status()
-        return response.text
-
-    def _parse_new_packages(self, xml_text: str) -> list[NewPackage]:
-        root = ET.fromstring(xml_text)
-        return [
-            _new_package_from_rss_item(item) for item in root.findall("channel/item")
-        ]
-
-    def _parse_new_releases(self, xml_text: str) -> list[NewRelease]:
-        root = ET.fromstring(xml_text)
-        return [
-            _new_release_from_rss_item(item) for item in root.findall("channel/item")
-        ]
-
-    def close(self) -> None:
-        """Close the underlying HTTP client."""
-        if self._client is not None:
-            self._client.close()
-            self._client = None
+        root = ET.fromstring(response.content)  # nosec B314 - see the import
+        return root.findall("channel/item")

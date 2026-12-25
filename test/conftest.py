@@ -12,6 +12,44 @@ from __future__ import annotations
 
 import pytest
 
+from pypi_librarian import rate_limit, transport
+from pypi_librarian.config import HttpConfig
+
+
+@pytest.fixture(autouse=True)
+def isolated_http(tmp_path_factory, monkeypatch):
+    """Keep tests off the user's cache and settings, and record sleeps.
+
+    Unit tests do not really wait. Integration tests do: they talk to real servers.
+    """
+    monkeypatch.setenv(
+        "PYPI_LIBRARIAN_CACHE_DIR", str(tmp_path_factory.mktemp("http-cache"))
+    )
+    monkeypatch.delenv("PYPI_LIBRARIAN_CONTACT", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def sleeps(request, monkeypatch) -> list[float]:
+    slept: list[float] = []
+    if request.node.get_closest_marker("integration"):
+        return slept
+
+    async def fake_async_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(rate_limit, "_throttles", {})
+    monkeypatch.setattr(transport, "_sleep", slept.append)
+    monkeypatch.setattr(transport, "_async_sleep", fake_async_sleep)
+    return slept
+
+
+@pytest.fixture()
+def fast() -> HttpConfig:
+    """No cache, so each request reaches the mock."""
+    return HttpConfig(use_cache=False)
+
+
 # ---------------------------------------------------------------------------
 # Fixtures — minimal valid PyPI API payloads for unit tests
 # ---------------------------------------------------------------------------
@@ -61,9 +99,9 @@ def sample_info_dict() -> dict:
 def sample_project_json(sample_info_dict, sample_release_file_dict) -> dict:
     return {
         "info": sample_info_dict,
-        "releases": {
-            "0.9.0": [],  # version with no files
-            "1.0.0": [sample_release_file_dict],
+        "ownership": {
+            "organization": None,
+            "roles": [{"role": "Owner", "user": "alice"}],
         },
         "urls": [sample_release_file_dict],
     }
@@ -113,14 +151,32 @@ def sample_rss_updates_xml() -> str:
 
 
 @pytest.fixture()
-def sample_user_html() -> str:
-    """Minimal PyPI user profile page HTML with two project links."""
-    return """\
-<html>
-<body>
-  <a href="/project/alpha/">alpha</a>
-  <a href="/project/beta/">beta</a>
-  <a href="/project/alpha/">alpha (duplicate)</a>
-  <a href="/about/">About</a>
-</body>
-</html>"""
+def sample_simple_json() -> dict:
+    """Shape recorded from https://pypi.org/simple/<name>/ (API version 1.4)."""
+
+    def entry(filename: str, **extra) -> dict:
+        return {
+            "filename": filename,
+            "url": f"https://files.pythonhosted.org/packages/{filename}",
+            "hashes": {"sha256": "0" * 64},
+            "size": 10,
+            "upload-time": "2024-01-01T00:00:00.000000Z",
+            "requires-python": ">=3.10",
+            "yanked": False,
+            "core-metadata": False,
+            "provenance": None,
+            **extra,
+        }
+
+    return {
+        "meta": {"api-version": "1.4", "_last-serial": 42},
+        "name": "test-pkg",
+        "project-status": {"status": "active"},
+        "versions": ["1.0.0", "0.9", "2.0.0b1"],
+        "files": [
+            entry("test-pkg-0.9.tar.gz", yanked="broken"),
+            entry("test_pkg-1.0.0-py3-none-any.whl"),
+            entry("test_pkg-1.0.0.tar.gz"),
+            entry("test_pkg-2.0.0b1-py3-none-any.whl"),
+        ],
+    }

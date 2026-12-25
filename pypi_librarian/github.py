@@ -1,37 +1,36 @@
-# coding=utf-8
-"""
-Optional GitHub metadata enrichment.
+"""Optional GitHub metadata for a project.
 
-Extracts a GitHub repository URL from a package's ``ProjectInfo`` and
-fetches public repository metadata (stars, open issues, last push date,
-default branch).
-
-A GitHub personal-access token can be supplied via the ``GITHUB_TOKEN``
-environment variable or the ``token`` argument to avoid rate limiting
-(60 unauthenticated req/hr vs 5 000 authenticated).  If the token is
-absent the call still succeeds but may be throttled for bulk workloads.
-
-The module gracefully returns ``None`` whenever GitHub enrichment is not
-possible (no URL found, 404, rate-limited, network error).
+The repository is found from the links in the project's metadata. A token, passed in or
+read from ``GITHUB_TOKEN``, raises GitHub's limit from 60 to 5000 requests an hour.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx2
+from pypi_librarian.errors import RateLimitedError
+from pypi_librarian.models import ProjectInfo
+from pypi_librarian.transport import SyncTransport
 
-__all__ = ["GitHubInfo", "fetch_github_info", "extract_github_repo"]
+__all__ = [
+    "GitHubInfo",
+    "extract_github_repo",
+    "fetch_github_info",
+    "fetch_github_info_for_project",
+]
 
 _GITHUB_API = "https://api.github.com"
-# Match https://github.com/owner/repo  (with optional .git suffix / trailing slash)
 _GITHUB_RE = re.compile(
-    r"https?://github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git)?/?$"
+    r"https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$",
+    re.IGNORECASE,
 )
+_NOT_OWNERS = {"sponsors", "orgs", "topics", "marketplace", "apps", "features"}
+# Labels most likely to be the project's own repository, best first.
+_LABELS = ("source", "source code", "repository", "github", "code", "homepage")
 
 
 @dataclass(frozen=True)
@@ -43,28 +42,28 @@ class GitHubInfo:
     stars: int
     forks: int
     open_issues: int
-    # ISO 8601 timestamp of the last push, e.g. "2024-03-15T12:00:00Z"
-    last_push: str | None
+    last_push: str | None  # ISO 8601, e.g. "2024-03-15T12:00:00Z"
     description: str | None
     archived: bool
     raw: dict[str, Any] = field(default_factory=dict)
 
 
-def extract_github_repo(
-    project_url: str | None, home_page: str | None
-) -> tuple[str, str] | None:
-    """
-    Extract ``(owner, repo)`` from a package's project or home-page URL.
-
-    Returns ``None`` if neither URL points to GitHub.
-    """
-    for url in (project_url, home_page):
-        if not url:
-            continue
-        m = _GITHUB_RE.match(url.strip())
-        if m:
-            return m.group(1), m.group(2)
+def extract_github_repo(urls: Iterable[str | None]) -> tuple[str, str] | None:
+    """Return ``(owner, repo)`` from the first URL that is inside a GitHub repository."""
+    for url in urls:
+        match = _GITHUB_RE.match(url.strip()) if url else None
+        if match and match.group(1).lower() not in _NOT_OWNERS:
+            return match.group(1), match.group(2)
     return None
+
+
+def _candidate_urls(info: ProjectInfo) -> list[str | None]:
+    def rank(label: str) -> int:
+        label = label.lower()
+        return _LABELS.index(label) if label in _LABELS else len(_LABELS)
+
+    labelled = sorted(info.project_urls.items(), key=lambda item: rank(item[0]))
+    return [info.project_url, *(url for _, url in labelled), info.home_page]
 
 
 def fetch_github_info(
@@ -72,42 +71,28 @@ def fetch_github_info(
     repo: str,
     *,
     token: str | None = None,
-    client: httpx2.Client | None = None,
+    transport: SyncTransport | None = None,
 ) -> GitHubInfo | None:
+    """Fetch repository metadata, or ``None`` if the repository does not exist.
+
+    Raises :class:`~pypi_librarian.errors.RateLimitedError` when GitHub's hourly limit
+    is used up.
     """
-    Fetch public repository metadata for *owner*/*repo* from the GitHub API.
-
-    Returns ``None`` if the repository is not found (404) or if the request
-    is rate-limited (403/429).  Other HTTP errors are raised.
-
-    Args:
-        owner: GitHub user or organisation name.
-        repo: Repository name.
-        token: GitHub personal-access token.  Falls back to the
-            ``GITHUB_TOKEN`` environment variable.  Optional — unauthenticated
-            requests are allowed but rate-limited to 60/hr.
-        client: Optional ``httpx2.Client`` to reuse.
-    """
-    resolved_token = token or os.environ.get("GITHUB_TOKEN")
-    headers: dict[str, str] = {"Accept": "application/vnd.github+json"}
-    if resolved_token:
-        headers["Authorization"] = f"Bearer {resolved_token}"
-
-    url = f"{_GITHUB_API}/repos/{owner}/{repo}"
-    _own_client = client is None
-    if _own_client:
-        client = httpx2.Client(timeout=30.0, headers=headers)
-    assert client is not None
-    try:
-        response = client.get(url, headers=headers)
-        if response.status_code in (403, 404, 429):
-            return None
-        response.raise_for_status()
-        data: dict[str, Any] = json.loads(response.text)
-    finally:
-        if _own_client:
-            client.close()
-
+    transport = transport or SyncTransport()
+    headers = {"Accept": "application/vnd.github+json"}
+    token = token or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    response = transport.get(f"{_GITHUB_API}/repos/{owner}/{repo}", headers=headers)
+    if response.status_code == 404:
+        return None
+    if (
+        response.status_code == 403
+        and response.headers.get("x-ratelimit-remaining") == "0"
+    ):
+        raise RateLimitedError("GitHub rate limit used up; set GITHUB_TOKEN for more")
+    response.raise_for_status()
+    data: dict[str, Any] = response.json()
     return GitHubInfo(
         owner=owner,
         repo=repo,
@@ -122,19 +107,13 @@ def fetch_github_info(
 
 
 def fetch_github_info_for_project(
-    project_url: str | None,
-    home_page: str | None,
+    info: ProjectInfo,
     *,
     token: str | None = None,
-    client: httpx2.Client | None = None,
+    transport: SyncTransport | None = None,
 ) -> GitHubInfo | None:
-    """
-    Convenience wrapper: extract the GitHub repo URL from project metadata
-    and fetch its info.  Returns ``None`` if no GitHub URL is found or if
-    the fetch fails gracefully.
-    """
-    coords = extract_github_repo(project_url, home_page)
-    if coords is None:
+    """Find the project's GitHub repository and fetch it. ``None`` if it has none."""
+    found = extract_github_repo(_candidate_urls(info))
+    if found is None:
         return None
-    owner, repo = coords
-    return fetch_github_info(owner, repo, token=token, client=client)
+    return fetch_github_info(*found, token=token, transport=transport)

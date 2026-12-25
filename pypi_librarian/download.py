@@ -1,13 +1,9 @@
 # coding=utf-8
 """
-Download PyPI distribution files (wheels, sdists) with checksum verification.
+Download distribution files with SHA-256 verification.
 
-Supports single-package and bulk async downloads with:
-- SHA256 checksum verification against PyPI-provided digests
-- Bounded concurrency via asyncio Semaphore
-- Resume via NDJSON checkpoint file (skip already-downloaded packages)
-- Rate limiting via token bucket
-- Sync wrappers for callers who don't need async
+Requests are made one at a time and spaced out by default. Interrupted bulk jobs can
+resume from a checkpoint file.
 
 Usage::
 
@@ -15,28 +11,25 @@ Usage::
 
     dl = Downloader(dest_dir="./packages")
     result = dl.download_one_sync("requests")
-
-    # Bulk:
-    results = dl.download_many_sync(["requests", "flask", "django"])
-
-    # Resume an interrupted bulk download:
     results = dl.go_or_resume_sync(["requests", "flask", "django"])
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-import httpx2
+from packaging.utils import canonicalize_name
 
+from pypi_librarian.config import DEFAULT_WORKERS, HttpConfig, clamp_workers
+from pypi_librarian.errors import ChecksumMismatchError
 from pypi_librarian.json_endpoints import AsyncJsonEndpoints
-from pypi_librarian.rate_limit import RateLimiter
+from pypi_librarian.transport import AsyncTransport
 from pypi_librarian.utils import run_async
 
 __all__ = ["DownloadPolicy", "DownloadResult", "Downloader"]
@@ -51,19 +44,19 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class DownloadPolicy:
-    """Configuration for how files are downloaded and handled.
+    """What to download, and how many files at once.
+
+    Speed is set by :attr:`HttpConfig.rate <pypi_librarian.config.HttpConfig.rate>`.
 
     Args:
-        file_types: Which distribution types to download.
-            Valid values: ``"bdist_wheel"``, ``"sdist"``, or ``"all"``.
-        max_workers: Maximum concurrent downloads.
-        rate_limit: Maximum HTTP requests per second (0 = unlimited).
-        verify_checksums: Whether to verify SHA256 after download.
+        file_types: Distribution types to fetch, such as ``"bdist_wheel"`` and
+            ``"sdist"``, or ``"all"``.
+        max_workers: Packages in progress at once. Public hosts allow at most 4.
+        verify_checksums: Whether to verify SHA-256 after download.
     """
 
     file_types: list[str] = field(default_factory=lambda: ["bdist_wheel", "sdist"])
-    max_workers: int = 10
-    rate_limit: float = 10.0
+    max_workers: int = DEFAULT_WORKERS
     verify_checksums: bool = True
 
 
@@ -141,13 +134,13 @@ class _Checkpoint:
 
 class Downloader:
     """
-    Download PyPI distribution files with checksum verification.
+    Download distribution files with checksum verification.
 
     Args:
-        dest_dir: Directory to save downloaded files into.
-        policy: Download configuration.  Defaults to downloading wheels
-            and sdists, 10 concurrent workers, 10 req/s rate limit.
-        base_url: PyPI base URL.
+        dest_dir: Directory to save into, as ``<name>/<version>/<file>``.
+        policy: What to download. Defaults to wheels and sdists, one at a time.
+        base_url: Package index to use.
+        config: HTTP settings, including the request rate.
     """
 
     def __init__(
@@ -155,10 +148,12 @@ class Downloader:
         dest_dir: str | Path = ".",
         policy: DownloadPolicy | None = None,
         base_url: str = "https://pypi.org",
+        config: HttpConfig | None = None,
     ) -> None:
         self.dest_dir = Path(dest_dir)
         self.policy = policy or DownloadPolicy()
         self.base_url = base_url.rstrip("/")
+        self.config = config or HttpConfig()
         self._checkpoint_path = self.dest_dir / ".pypi_checkpoint.ndjson"
 
     # ------------------------------------------------------------------
@@ -168,144 +163,32 @@ class Downloader:
     async def download_one(
         self, name: str, version: str | None = None
     ) -> DownloadResult:
-        """
-        Download distribution files for a single package.
-
-        If *version* is ``None``, downloads the latest version.
-        Returns a :class:`DownloadResult` with file paths and any errors.
-        """
-        self.dest_dir.mkdir(parents=True, exist_ok=True)
-
-        api = AsyncJsonEndpoints(repo_url=f"{self.base_url}/pypi")
-        limiter = (
-            RateLimiter(rate=self.policy.rate_limit)
-            if self.policy.rate_limit > 0
-            else None
-        )
-
-        try:
-            if version:
-                data = await api.package_version_json(name, version)
-            else:
-                data = await api.package_json(name)
-
-            if data is None:
-                ver = f"{version}" if version else "latest"
-                return DownloadResult(
-                    name=name,
-                    version=ver,
-                    errors=[f"Package {name!r} (version {ver}) not found on PyPI"],
-                )
-
-            actual_version = data["info"]["version"]
-            files_data = data.get("urls") or []
-
-            return await self._download_files(name, actual_version, files_data, limiter)
-        finally:
-            await api.close()
+        """Download one package, at its latest version by default."""
+        async with AsyncTransport(self.config) as transport:
+            return await self._download_package(transport, name, version)
 
     async def download_many(
         self, names: list[str], versions: dict[str, str] | None = None
     ) -> list[DownloadResult]:
         """
-        Download distribution files for multiple packages concurrently.
+        Download several packages. One failing does not stop the rest.
 
         Args:
             names: Package names to download.
-            versions: Optional mapping of name -> version.  If a name is
-                not in the mapping, the latest version is downloaded.
-
-        Returns a list of :class:`DownloadResult` — one per package.
-        Failed packages do not abort the batch.
+            versions: Optional name -> version. Others get their latest version.
         """
-        versions = versions or {}
-        sem = asyncio.Semaphore(self.policy.max_workers)
-
-        async def _one(pkg_name: str) -> DownloadResult:
-            async with sem:
-                return await self.download_one(pkg_name, versions.get(pkg_name))
-
-        results = await asyncio.gather(
-            *[_one(n) for n in names], return_exceptions=True
-        )
-        out: list[DownloadResult] = []
-        for name, result in zip(names, results):
-            if isinstance(result, BaseException):
-                out.append(
-                    DownloadResult(
-                        name=name,
-                        version=versions.get(name, "latest"),
-                        errors=[f"{type(result).__name__}: {result}"],
-                    )
-                )
-            else:
-                out.append(result)
-        return out
+        return await self._download_all(names, versions or {}, None)
 
     async def go_or_resume(
         self, names: list[str], versions: dict[str, str] | None = None
     ) -> list[DownloadResult]:
-        """
-        Download packages, skipping those already completed per checkpoint.
+        """Like :meth:`download_many`, but skip what an earlier run completed.
 
-        Reads the checkpoint file in *dest_dir*, skips done packages,
-        downloads the rest, and appends results to the checkpoint.
+        Each package is recorded in a checkpoint file in *dest_dir* as it finishes.
         """
         self.dest_dir.mkdir(parents=True, exist_ok=True)
-        versions = versions or {}
         checkpoint = _Checkpoint(self._checkpoint_path)
-
-        # Resolve versions for packages we need to check
-        api = AsyncJsonEndpoints(repo_url=f"{self.base_url}/pypi")
-        todo_names: list[str] = []
-        todo_versions: dict[str, str] = {}
-        skipped_results: list[DownloadResult] = []
-
-        try:
-            for name in names:
-                ver = versions.get(name)
-                if ver and checkpoint.is_done(name, ver):
-                    skipped_results.append(
-                        DownloadResult(name=name, version=ver, skipped=["checkpoint"])
-                    )
-                    continue
-                if not ver:
-                    # Need to resolve latest version to check checkpoint
-                    data = await api.package_json(name)
-                    if data is None:
-                        skipped_results.append(
-                            DownloadResult(
-                                name=name,
-                                version="unknown",
-                                errors=[f"Package {name!r} not found"],
-                            )
-                        )
-                        continue
-                    ver = data["info"]["version"]
-                    if checkpoint.is_done(name, ver):
-                        skipped_results.append(
-                            DownloadResult(
-                                name=name, version=ver, skipped=["checkpoint"]
-                            )
-                        )
-                        continue
-                todo_names.append(name)
-                todo_versions[name] = ver
-        finally:
-            await api.close()
-
-        logger.info(
-            "Checkpoint: %d skipped, %d to download",
-            len(skipped_results),
-            len(todo_names),
-        )
-
-        new_results = await self.download_many(todo_names, todo_versions)
-        for result in new_results:
-            if result.files and not result.errors:
-                checkpoint.mark_done(result)
-
-        return skipped_results + new_results
+        return await self._download_all(names, versions or {}, checkpoint)
 
     # ------------------------------------------------------------------
     # Sync wrappers
@@ -333,74 +216,102 @@ class Downloader:
     # Private helpers
     # ------------------------------------------------------------------
 
+    async def _download_all(
+        self,
+        names: list[str],
+        versions: dict[str, str],
+        checkpoint: _Checkpoint | None,
+    ) -> list[DownloadResult]:
+        host = urlsplit(self.base_url).hostname or ""
+        slots = asyncio.Semaphore(clamp_workers(self.policy.max_workers, host))
+
+        async with AsyncTransport(self.config) as transport:
+
+            async def one(name: str) -> DownloadResult:
+                version = versions.get(name)
+                async with slots:
+                    try:
+                        return await self._download_package(
+                            transport, name, version, checkpoint
+                        )
+                    except Exception as exc:
+                        logger.debug("Failed on %s", name, exc_info=True)
+                        return DownloadResult(
+                            name=name,
+                            version=version or "latest",
+                            errors=[f"{type(exc).__name__}: {exc}"],
+                        )
+
+            return await asyncio.gather(*[one(name) for name in names])
+
+    async def _download_package(
+        self,
+        transport: AsyncTransport,
+        name: str,
+        version: str | None,
+        checkpoint: _Checkpoint | None = None,
+    ) -> DownloadResult:
+        canonicalize_name(name, validate=True)  # the name becomes a directory
+        if checkpoint and version and checkpoint.is_done(name, version):
+            return DownloadResult(name=name, version=version, skipped=["checkpoint"])
+
+        api = AsyncJsonEndpoints(transport, repo_url=f"{self.base_url}/pypi")
+        if version:
+            data = await api.package_version_json(name, version)
+        else:
+            data = await api.package_json(name)
+        if data is None:
+            wanted = version or "latest"
+            return DownloadResult(
+                name=name,
+                version=wanted,
+                errors=[f"Package {name!r} (version {wanted}) not found on PyPI"],
+            )
+
+        actual = data["info"]["version"]
+        if checkpoint and checkpoint.is_done(name, actual):
+            return DownloadResult(name=name, version=actual, skipped=["checkpoint"])
+        result = await self._download_files(
+            transport, name, actual, data.get("urls") or []
+        )
+        if checkpoint and not result.errors:
+            checkpoint.mark_done(result)
+        return result
+
     async def _download_files(
         self,
+        transport: AsyncTransport,
         name: str,
         version: str,
         files_data: list[dict[str, Any]],
-        limiter: RateLimiter | None,
     ) -> DownloadResult:
         result = DownloadResult(name=name, version=version)
-        pkg_dir = self.dest_dir / name / version
-        pkg_dir.mkdir(parents=True, exist_ok=True)
+        folder = self.dest_dir / name / version
+        wanted = self.policy.file_types
 
         for file_info in files_data:
             filename = file_info["filename"]
-            packagetype = file_info.get("packagetype", "")
-
-            # Filter by policy
+            if Path(filename).name != filename:
+                result.errors.append(f"{filename!r}: unsafe file name")
+                continue
+            dest = folder / filename
             if (
-                "all" not in self.policy.file_types
-                and packagetype not in self.policy.file_types
-            ):
+                "all" not in wanted and file_info.get("packagetype") not in wanted
+            ) or dest.exists():
                 result.skipped.append(filename)
                 continue
 
-            dest_path = pkg_dir / filename
-
-            # Skip already-downloaded files
-            if dest_path.exists():
-                result.skipped.append(filename)
-                continue
-
-            url = file_info["url"]
-            expected_sha256 = (file_info.get("digests") or {}).get("sha256", "")
-
+            sha256 = (file_info.get("digests") or {}).get("sha256")
+            if not self.policy.verify_checksums:
+                sha256 = None
+            folder.mkdir(parents=True, exist_ok=True)
             try:
-                if limiter:
-                    await limiter.acquire()
-                await self._download_file(url, dest_path, expected_sha256)
-                result.files.append(str(dest_path))
-            except _ChecksumMismatch as exc:
+                await transport.download(file_info["url"], dest, sha256)
+                result.files.append(str(dest))
+            except ChecksumMismatchError as exc:
                 result.checksum_ok = False
                 result.errors.append(f"{filename}: {exc}")
-                # Remove the bad file
-                if dest_path.exists():
-                    dest_path.unlink()
             except Exception as exc:
                 result.errors.append(f"{filename}: {type(exc).__name__}: {exc}")
 
         return result
-
-    async def _download_file(self, url: str, dest: Path, expected_sha256: str) -> None:
-        """Download a single file and verify its SHA256 checksum."""
-        async with httpx2.AsyncClient(timeout=120.0) as client:
-            async with client.stream("GET", url) as response:
-                response.raise_for_status()
-                sha256 = hashlib.sha256()
-                with open(dest, "wb") as f:
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        f.write(chunk)
-                        sha256.update(chunk)
-
-        if self.policy.verify_checksums and expected_sha256:
-            actual = sha256.hexdigest()
-            if actual != expected_sha256:
-                raise _ChecksumMismatch(
-                    f"SHA256 mismatch: expected {expected_sha256}, got {actual}"
-                )
-            logger.debug("Checksum OK: %s", dest.name)
-
-
-class _ChecksumMismatch(Exception):
-    """Raised when a downloaded file fails SHA256 verification."""

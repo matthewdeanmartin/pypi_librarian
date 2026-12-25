@@ -1,88 +1,54 @@
 # Getting Started
 
-## Requirements
-
-- Python 3.10 or later
-- Works on Linux, macOS, and Windows
-
-## Installation
-
-Install from PyPI:
+## Install
 
 ```bash
-pip install pypi_librarian
-```
-
-Or with [uv](https://docs.astral.sh/uv/):
-
-```bash
-uv add pypi_librarian
-```
-
-## Verify the install
-
-```bash
+pip install pypi_librarian      # or: uv add pypi_librarian
 pypi-librarian --version
 ```
 
-## First steps — CLI
+Needs Python 3.11 or later, on Linux, macOS or Windows.
 
-Look up a package:
-
-```bash
-pypi-librarian info httpx
-```
-
-List all released versions:
+## From the command line
 
 ```bash
-pypi-librarian versions httpx
-```
-
-See the newest packages on PyPI:
-
-```bash
-pypi-librarian latest
-```
-
-Download the latest wheel and source distribution:
-
-```bash
+pypi-librarian info httpx            # metadata
+pypi-librarian versions httpx        # every version
+pypi-librarian metadata httpx        # core metadata as JSON
+pypi-librarian owners httpx          # who can publish it
+pypi-librarian updates               # recent releases on PyPI
 pypi-librarian download httpx --dest ./downloads
 ```
 
-## First steps — Python
+## From Python
 
 ```python
 from pypi_librarian import Repository
 
 repo = Repository()
-
-# Fetch all metadata for a package
 project = repo.get_project("httpx")
 
-print(project.info.name)          # "httpx"
-print(project.info.version)       # latest version string
-print(project.info.summary)       # one-line description
-print(project.info.license)       # license identifier
-print(project.info.requires_python)  # e.g. ">=3.8"
+print(project.name)
+print(project.info.version)
+print(project.info.requires_python)
 
-# List every released version
-for release in project.releases:
+for release in project.releases:      # one more request, on first use
     print(release.version, len(release.files), "file(s)")
 ```
 
-## What is NOT included
+## Before you automate it
 
-pypi-librarian intentionally does not:
+Set a contact, so that PyPI's operators can reach you instead of blocking you:
 
-- **Install** packages into your environment — use `pip` or `uv` for that
-- **Upload** packages to PyPI — use `twine` for that
-- **Mirror** PyPI at scale — use `bandersnatch` for that
-- **Search** PyPI by keyword — PyPI has no public search API
+```bash
+export PYPI_LIBRARIAN_CONTACT=you@example.com
+```
 
-## Next steps
+[Good Manners](good-manners.md) explains the defaults.
 
-- See [CLI Reference](cli.md) for all available commands
-- See [Python API](api.md) to use pypi-librarian as a library
-- See [Bulk Operations](bulk.md) for concurrent downloads and metadata fetching
+## What it does not do
+
+- Install packages. Use `pip` or `uv`.
+- Upload packages. Use `twine`.
+- Mirror PyPI. Use `bandersnatch`.
+- Get past PyPI's bot challenge. Pages behind it raise `BotChallengeError`.

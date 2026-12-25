@@ -1,26 +1,23 @@
-# coding=utf-8
-"""
-Download statistics from pypistats.org.
+"""Download counts from https://pypistats.org, a third-party service.
 
-Fetches from ``https://pypistats.org/api/packages/{name}/recent``.
-Returns a :class:`DownloadStats` dataclass with last-day, last-week,
-and last-month counts.
-
-The stats endpoint is public and does not require authentication, but
-results are cached aggressively on the server side (updated daily).
+It asks clients to cache results and not to fetch an endpoint more than once a day, so
+answers are kept for a day. For counts across many packages it asks you to query
+BigQuery instead of this API.
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx2
+from packaging.utils import canonicalize_name
+
+from pypi_librarian.transport import SyncTransport
 
 __all__ = ["DownloadStats", "fetch_download_stats"]
 
 _BASE = "https://pypistats.org/api"
+_DAY = 86400.0
 
 
 @dataclass(frozen=True)
@@ -35,47 +32,21 @@ class DownloadStats:
 
 
 def fetch_download_stats(
-    name: str,
-    *,
-    client: httpx2.Client | None = None,
+    name: str, *, transport: SyncTransport | None = None
 ) -> DownloadStats | None:
-    """
-    Fetch download stats for *name* from pypistats.org.
-
-    Returns ``None`` if the package is unknown to pypistats (404).
-    Raises ``httpx2.HTTPStatusError`` on other HTTP errors.
-
-    Args:
-        name: PyPI package name.
-        client: Optional ``httpx2.Client`` to reuse.  A temporary client is
-            created and closed if not provided.
-    """
-    url = f"{_BASE}/packages/{name}/recent"
-    _own_client = client is None
-    if _own_client:
-        client = httpx2.Client(timeout=30.0)
-    assert client is not None
-    try:
-        response = client.get(url)
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        data: dict[str, Any] = json.loads(response.text)
-    finally:
-        if _own_client:
-            client.close()
-
-    rows: list[dict[str, Any]] = data.get("data", [])
-    counts: dict[str, int] = {}
-    for row in rows:
-        category = row.get("category", "")
-        downloads = int(row.get("downloads", 0))
-        counts[category] = downloads
-
+    """Fetch recent download counts, or ``None`` if pypistats does not know *name*."""
+    transport = transport or SyncTransport()
+    normal = canonicalize_name(name, validate=True)
+    response = transport.get(f"{_BASE}/packages/{normal}/recent", min_ttl=_DAY)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    data: dict[str, Any] = response.json()
+    counts: dict[str, int] = data["data"]
     return DownloadStats(
         package=name,
-        last_day=counts.get("last_day", 0),
-        last_week=counts.get("last_week", 0),
-        last_month=counts.get("last_month", 0),
+        last_day=counts["last_day"],
+        last_week=counts["last_week"],
+        last_month=counts["last_month"],
         raw=data,
     )

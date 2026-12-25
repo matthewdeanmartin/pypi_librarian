@@ -1,8 +1,8 @@
 # Data Models
 
-All models are **frozen dataclasses** (immutable after creation). Every model carries a `raw` field containing the original API response dict, which lets you access fields that pypi-librarian does not yet model explicitly.
+Results are dataclasses. Most have a `raw` field holding the original response, for fields that are not modelled.
 
-Import models from:
+Import them from:
 
 ```python
 from pypi_librarian.models import (
@@ -14,9 +14,9 @@ from pypi_librarian.models import (
     User,
     NewPackage,
     NewRelease,
-    DownloadPolicy,
-    DownloadResult,
+    Ownership,
 )
+from pypi_librarian import DownloadPolicy, DownloadResult
 ```
 
 ---
@@ -30,10 +30,15 @@ A package across all its versions.
 class Project:
     name: str                        # canonical package name
     info: ProjectInfo                # metadata from the latest version
-    releases: list[Release]          # every released version
     latest_files: list[ReleaseFile]  # distribution files for the latest version
     raw: dict[str, Any]              # original JSON from PyPI
+    ownership: Ownership | None      # who can publish it
+
+    @property
+    def releases(self) -> list[Release]: ...  # versions with files, oldest first
 ```
+
+`releases` makes one request the first time it is read, and keeps the result.
 
 **Example:**
 
@@ -74,6 +79,8 @@ class ProjectInfo:
     yanked: bool
     yanked_reason: str | None
     raw: dict[str, Any]
+    license_expression: str | None   # SPDX; newer packages use this, not license
+    project_urls: dict[str, str]     # label -> URL
 ```
 
 ---
@@ -110,7 +117,7 @@ class ReleaseFile:
     filename: str              # e.g. "requests-2.28.1-py3-none-any.whl"
     url: str                   # direct download URL
     size: int                  # file size in bytes
-    md5_digest: str            # MD5 digest (deprecated; prefer sha256)
+    md5_digest: str            # empty when the file came from Project.releases
     sha256_digest: str         # SHA-256 digest for verification
     packagetype: str           # "bdist_wheel", "sdist", etc.
     python_version: str        # "py3", "cp311", "source", etc.
@@ -119,6 +126,9 @@ class ReleaseFile:
     yanked: bool
     yanked_reason: str | None
     raw: dict[str, Any]
+    core_metadata_sha256: str | None
+    provenance_url: str | None  # attestations, if published
+    metadata_url: str | None    # property: standalone METADATA file, if any
 ```
 
 **Common `packagetype` values:**
@@ -158,6 +168,7 @@ class User:
     name: str            # PyPI username
     packages: list[str]  # package names (not full objects)
     raw: dict[str, Any]
+    roles: dict[str, str]  # package name -> role, empty if unknown
 ```
 
 ---
@@ -202,8 +213,7 @@ Controls how downloads are executed.
 @dataclass(frozen=True)
 class DownloadPolicy:
     file_types: list[str] = field(default_factory=lambda: ["bdist_wheel", "sdist"])
-    max_workers: int = 10          # concurrent download threads
-    rate_limit: float = 10.0       # max HTTP requests per second (0 = unlimited)
+    max_workers: int = 1           # packages in progress at once
     verify_checksums: bool = True   # verify SHA-256 after each download
 ```
 
@@ -223,6 +233,51 @@ class DownloadResult:
     skipped: list[str]     # filenames that were skipped (wrong type, already exists, etc.)
     checksum_ok: bool      # True if all SHA-256 checks passed
 ```
+
+---
+
+## `CoreMetadata`
+
+One release's core metadata, from `get_core_metadata`. It has `name`, `version`, `summary`, `description`, `author`, `author_email`, `maintainer`, `maintainer_email`, `license`, `license_expression`, `requires_python`, `requires_dist`, `classifiers`, `project_urls` and `raw`. `source` says where it came from: `pep658`, `json`, `uv-cache` or `pip-cache`.
+
+---
+
+## `SimpleProject`
+
+A project as the Index API shows it, from `get_simple_project`.
+
+| Member | Description |
+|---|---|
+| `files` | `list[ReleaseFile]` |
+| `versions` | Versions that have files, oldest first |
+| `status`, `status_reason` | `active`, `archived`, `quarantined` or `deprecated` |
+| `last_serial` | Serial of its last change |
+| `releases()` | Files grouped by version |
+| `latest_version()` | Newest version, avoiding yanked and pre-releases if it can |
+
+---
+
+## `IndexSnapshot`
+
+Every project on the index, from `get_index`: `last_serial`, `projects` (name to serial) and `changed_since(serial)`.
+
+---
+
+## `Ownership`
+
+`organization` (or `None`) and `roles`, a tuple of `(role, username)`.
+
+---
+
+## `ChangeEvent`
+
+One entry of PyPI's journal, from `iter_changes`: `name`, `version`, `timestamp`, `action` and `serial`.
+
+---
+
+## `WarehouseHit`
+
+One result of `browse` or `search`: `name`, `version` and `summary`.
 
 ---
 

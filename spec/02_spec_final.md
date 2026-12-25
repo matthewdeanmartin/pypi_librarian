@@ -1,5 +1,7 @@
 # PyPI Librarian — Final Spec & Phased Roadmap
 
+> Historical. For the current design see `AGENTS.md` and `docs/`.
+
 ## Core Identity
 
 `pypi_librarian` is a **programmer-friendly Python library** for querying and consuming PyPI data. It is not a package

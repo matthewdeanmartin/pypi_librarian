@@ -8,18 +8,16 @@ from __future__ import annotations
 import pytest
 
 from pypi_librarian.models import (
+    Ownership,
     Package,
     Project,
     ProjectInfo,
     Release,
     ReleaseFile,
-    User,
     _package_from_json,
     _project_from_json,
     _project_info_from_dict,
     _release_file_from_dict,
-    _release_from_version_entry,
-    _user_from_html,
 )
 
 # ---------------------------------------------------------------------------
@@ -117,22 +115,12 @@ def test_project_info_is_frozen(sample_info_dict):
         info.name = "changed"  # type: ignore[misc]
 
 
-# ---------------------------------------------------------------------------
-# Release
-# ---------------------------------------------------------------------------
-
-
-def test_release_from_version_entry_with_files(sample_release_file_dict):
-    release = _release_from_version_entry("1.0.0", [sample_release_file_dict])
-    assert release.version == "1.0.0"
-    assert len(release.files) == 1
-    assert isinstance(release.files[0], ReleaseFile)
-
-
-def test_release_from_version_entry_empty():
-    release = _release_from_version_entry("0.9.0", [])
-    assert release.version == "0.9.0"
-    assert release.files == []
+def test_metadata_url_only_when_pypi_has_the_file(sample_release_file_dict):
+    without = _release_file_from_dict(sample_release_file_dict)
+    assert without.metadata_url is None
+    sample_release_file_dict["core-metadata"] = {"sha256": "ab"}
+    with_file = _release_file_from_dict(sample_release_file_dict)
+    assert with_file.metadata_url == with_file.url + ".metadata"
 
 
 # ---------------------------------------------------------------------------
@@ -145,15 +133,26 @@ def test_project_from_json(sample_project_json):
     assert isinstance(project, Project)
     assert project.name == "test-pkg"
     assert isinstance(project.info, ProjectInfo)
-    assert len(project.releases) == 2
     assert len(project.latest_files) == 1
 
 
-def test_project_releases_include_empty_versions(sample_project_json):
+def test_project_releases_load_once_and_only_when_used(sample_project_json):
+    calls = []
+
+    def loader():
+        calls.append(1)
+        return [Release("1.0.0", [])]
+
+    project = _project_from_json(sample_project_json, loader)
+    assert calls == []
+    assert [r.version for r in project.releases] == ["1.0.0"]
+    assert project.releases
+    assert calls == [1]
+
+
+def test_project_ownership(sample_project_json):
     project = _project_from_json(sample_project_json)
-    versions = [r.version for r in project.releases]
-    assert "0.9.0" in versions
-    assert "1.0.0" in versions
+    assert project.ownership == Ownership(None, (("Owner", "alice"),))
 
 
 def test_project_raw_is_original(sample_project_json):
@@ -173,32 +172,3 @@ def test_package_from_json(sample_project_json):
     assert pkg.version == "1.0.0"
     assert isinstance(pkg.info, ProjectInfo)
     assert len(pkg.files) == 1
-
-
-# ---------------------------------------------------------------------------
-# User
-# ---------------------------------------------------------------------------
-
-
-def test_user_from_html(sample_user_html):
-    user = _user_from_html("testuser", sample_user_html)
-    assert isinstance(user, User)
-    assert user.name == "testuser"
-    assert "alpha" in user.packages
-    assert "beta" in user.packages
-
-
-def test_user_from_html_deduplicates(sample_user_html):
-    user = _user_from_html("testuser", sample_user_html)
-    assert user.packages.count("alpha") == 1
-
-
-def test_user_from_html_excludes_non_project_links(sample_user_html):
-    user = _user_from_html("testuser", sample_user_html)
-    assert "about" not in user.packages
-    assert "About" not in user.packages
-
-
-def test_user_from_html_empty_page():
-    user = _user_from_html("nobody", "<html><body>No packages</body></html>")
-    assert user.packages == []

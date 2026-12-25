@@ -5,6 +5,6 @@ build:
   tools:
     python: "3"
   commands:
-    - pip install zensical
-    - zensical build --config-file docs/zensical.toml
-    - mkdir -p $READTHEDOCS_OUTPUT/html && cp -r docs/site/. $READTHEDOCS_OUTPUT/html
+    - pip install -r requirements-docs.txt
+    - zensical build
+    - mkdir -p $READTHEDOCS_OUTPUT/html && cp -r site/. $READTHEDOCS_OUTPUT/html

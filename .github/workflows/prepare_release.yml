@@ -1,0 +1,141 @@
+# Release, step 1 of 2: bump the version, prove it builds, then open a PR.
+#
+# The PR opens only if the bumped source passes its tests and builds, so a broken
+# release never reaches master. If this fails, fix master and run it again: it reuses
+# the same version and branch.
+#
+# Next: merge the PR. "Create Draft Release" then drafts the GitHub release from that
+# commit; publishing the draft tags it and starts release.yml. See docs/releasing.md.
+
+---
+name: Prepare Release
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, or 'auto' for the unpublished or next version"
+        default: auto
+        required: true
+      allow_unpublished:
+        description: Abandon an earlier version that never reached PyPI
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      branch: ${{ steps.bump.outputs.branch }}
+      commit_sha: ${{ steps.bump.outputs.commit_sha }}
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      # --no-skip-ci: merging a [skip ci] commit would skip the draft release.
+      - name: Bump version and push branch
+        id: bump
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          ABANDON: ${{ inputs.allow_unpublished && '--allow-unpublished' || '' }}
+        run: >-
+          uv run kaclm release-bump --version "$VERSION" --base master
+          --check-pypi pypi-librarian
+          --no-skip-ci --github-output --yes ${ABANDON:+"$ABANDON"}
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: bump
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.bump.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Run every check and build
+        run: make check
+
+      - name: Verify the build carries the new version
+        env:
+          VERSION: ${{ needs.bump.outputs.version }}
+        run: uv run kaclm release-verify --version "$VERSION" --dist dist
+
+  pull-request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [bump, check]
+    # The branch is master itself when the version was already prepared.
+    if: needs.bump.outputs.branch != 'master'
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Open release PR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.bump.outputs.branch }}
+          VERSION: ${{ needs.bump.outputs.version }}
+        run: >-
+          uv run kaclm github-pr --repository "$GITHUB_REPOSITORY"
+          --head "$BRANCH" --base master --no-skip-ci
+          --title "chore: release $VERSION"
+          --body "Bumps to $VERSION. Lint, tests and the build already passed in Prepare Release. After merging, publish the draft GitHub release to tag this version and upload it."
