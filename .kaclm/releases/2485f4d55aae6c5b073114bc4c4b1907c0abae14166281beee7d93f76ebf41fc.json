@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "tag": "v1.0.0",
+  "version": "1.0.0",
+  "base_sha": "8acbc0cd6ef1feae85c98e674e6cdf7110130a4f",
+  "component": "default",
+  "repository": "matthewdeanmartin/pypi_librarian",
+  "release_id": null,
+  "tag_sha": "",
+  "changelog": "CHANGELOG.md",
+  "version_files": [
+    "pypi_librarian/_version.py"
+  ]
+}
