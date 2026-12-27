@@ -16,6 +16,7 @@ dependencies = [
   "httpx2>=2.0,<3",
   "packaging>=24.1",
 ]
+keywords = ["pypi", "pypi-api", "package-metadata", "api-client"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "License :: OSI Approved :: MIT License",
