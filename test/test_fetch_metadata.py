@@ -75,6 +75,11 @@ def test_whole_index_fetches_only_what_changed(
     before = len(httpx2_mock.get_requests())
     assert FetchMetadata(tmp_path).run(everything=True) == 2
     assert len(httpx2_mock.get_requests()) - before == 3  # index, beta, gamma
+    # The later entry for beta supersedes its original serial.
+    serve_index(alpha=1, beta=5, gamma=6)
+    before = len(httpx2_mock.get_requests())
+    assert FetchMetadata(tmp_path).run(everything=True) == 0
+    assert len(httpx2_mock.get_requests()) - before == 1  # index only
 
 
 def test_crawling_everything_must_be_deliberate(tmp_path, httpx2_mock):

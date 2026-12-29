@@ -45,12 +45,13 @@ class _Manifest:
         self._path = path
         self._rows: dict[str, dict[str, Any]] = {}
         if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                try:
-                    row = json.loads(line)
-                    self._rows[row["name"]] = row
-                except (json.JSONDecodeError, KeyError, TypeError):
-                    continue  # a run was interrupted while writing this line
+            with open(path, encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        self._rows[row["name"]] = row
+                    except (json.JSONDecodeError, KeyError, TypeError):
+                        continue  # a run was interrupted while writing this line
 
     def get(self, name: str) -> dict[str, Any]:
         return self._rows.get(name, {})
